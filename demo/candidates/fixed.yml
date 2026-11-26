@@ -1,0 +1,9 @@
+flag: delivery_checkout_config
+enabled: true
+default: {delivery_fee_cents: 499}
+override:
+  rule:
+    trait: app_version
+    operator: "SemVer >="
+    value: "2.0.0"
+  payload: {delivery: {fee_cents: 499}}

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Delivery Checkout</title>
+<style>
+  body { margin: 0; background: #eff3f8; color: #1d2633; font: 16px system-ui, sans-serif; }
+  main { background: white; max-width: 390px; margin: 42px auto; padding: 26px; border: 1px solid #d9e0ea; border-radius: 12px; }
+  h1 { margin: 0 0 4px; }
+  .version { color: #4b5869; margin: 0 0 24px; }
+  dl { margin: 20px 0; }
+  dl div { display: flex; gap: 12px; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #e5e9ef; }
+  dd { margin: 0; font-weight: 600; }
+  button { width: 100%; background: #2459aa; color: white; border: 0; border-radius: 6px; padding: 12px; font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { background: #dde2ea; color: #526073; cursor: default; }
+  [data-error="true"] { color: #922a2b; }
+  @media (max-width: 480px) { main { margin: 20px 12px; } }
+</style>
+<body>
+  <main id="checkout-view">
+    <h1>Delivery checkout</h1>
+    <p id="build-version" class="version"></p>
+    <dl>
+      <div><dt>Basket</dt><dd>$24.00</dd></div>
+      <div><dt>Delivery fee</dt><dd id="delivery-fee" role="status">Loading…</dd></div>
+    </dl>
+    <button id="place-order" disabled>Checkout</button>
+    <p id="order-status" role="status" hidden></p>
+  </main>
+  <script type="module">
+    import { version, readDeliveryFee } from "./build.js";
+
+    const fee = document.querySelector("#delivery-fee");
+    const button = document.querySelector("#place-order");
+    const order = document.querySelector("#order-status");
+    document.querySelector("#build-version").textContent = `Client ${version}`;
+    button.addEventListener("click", () => {
+      order.hidden = false;
+      order.textContent = "Test order placed";
+      button.disabled = true;
+    });
+
+    try {
+      const response = await fetch("/api/checkout-config", {
+        headers: { "X-Client-Version": version }
+      });
+      if (!response.ok) throw new Error("Config request failed");
+      const cents = readDeliveryFee(await response.json());
+      if (!Number.isSafeInteger(cents) || cents < 0) throw new Error("Invalid fee");
+      fee.textContent = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(cents / 100);
+      button.disabled = false;
+    } catch {
+      fee.textContent = "Delivery fee unavailable";
+      fee.dataset.error = "true";
+    } finally {
+      document.querySelector("#checkout-view").dataset.ready = "true";
+    }
+  </script>
+</body>
+</html>

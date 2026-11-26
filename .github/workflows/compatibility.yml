@@ -1,0 +1,70 @@
+name: Client compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Candidate to test
+        type: choice
+        default: fixed
+        options:
+          - bad
+          - fixed
+          - legacy-only
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    name: Run compatibility cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen
+      - run: uv run --frozen playwright install --with-deps chromium
+      - run: docker compose up -d --wait --wait-timeout 180
+      - name: Test candidate in Chromium
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          uv run --frozen python -m client_compatibility_lab run \
+            --candidate "demo/candidates/${CANDIDATE}.yml" --out artifacts/run
+      - name: Upload browser evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: compatibility-evidence
+          path: artifacts/run/
+          if-no-files-found: ignore
+
+  dry-run-promotion:
+    name: Dry-run promotion
+    needs: compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: compatibility-evidence
+          path: evidence
+      - name: Verify tested candidate
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          evidence = Path("evidence")
+          report = json.loads((evidence / "report.json").read_bytes())
+          digest = hashlib.sha256((evidence / "candidate.yml").read_bytes()).hexdigest()
+          if report["status"] != "PASS" or digest != report["candidate_sha256"]:
+              raise SystemExit("The candidate does not match a passing compatibility report")
+          print(f"Dry-run promotion accepted candidate {digest}")
+          PY

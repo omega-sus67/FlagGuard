@@ -1,0 +1,3 @@
+flag: delivery_checkout_config
+enabled: true
+default: {delivery_fee_cents: 499}

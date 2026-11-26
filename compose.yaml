@@ -1,0 +1,46 @@
+name: client-compatibility-lab
+
+x-flagsmith: &flagsmith
+  image: flagsmith/flagsmith:2.295.0
+  environment:
+    DATABASE_URL: postgresql://postgres:local-lab-db@postgres:5432/flagsmith
+    ENVIRONMENT: production
+    DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
+    FLAGSMITH_DOMAIN: localhost:${LAB_FLAGSMITH_PORT:-8015}
+    DJANGO_SECRET_KEY: local-client-compatibility-lab-only
+    USE_POSTGRES_FOR_ANALYTICS: "true"
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: local-lab-db
+      POSTGRES_DB: flagsmith
+    volumes:
+      - flagsmith-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "flagsmith"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  migrate-db:
+    <<: *flagsmith
+    command: migrate
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  flagsmith:
+    <<: *flagsmith
+    command: serve
+    ports:
+      - "127.0.0.1:${LAB_FLAGSMITH_PORT:-8015}:8000"
+    depends_on:
+      migrate-db:
+        condition: service_completed_successfully
+
+volumes:
+  flagsmith-data:
