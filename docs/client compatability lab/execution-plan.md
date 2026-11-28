@@ -1,5 +1,7 @@
 # Client Compatibility Lab Execution Plan
 
+The rollout rehearsal is now the submission demo. The milestones below describe the original payload compatibility prototype. [Current architecture](tech-stack.md#rollout-rehearsal) · [Current storyboard](demo.md)
+
 Build one usable release check before polishing the report. The main milestone is three reproducible outcomes from real self-hosted Flagsmith and the same two client archives. The event closes **Sunday, November 29, 2026 at 8:00 PM IST**. The working target is to submit by **6:00 PM IST**. Each entrant registers, and the submission includes a public GitHub repository, setup README explaining the Flagsmith integration, and short demo video. [Official Toggle Wars rules](https://www.wemakedevs.org/hackathons/flagsmith/rules)
 
 [Product idea](idea.md) · [Technical stack and architecture](tech-stack.md) · [Demo storyboard](demo.md)

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ report.candidate }} · Client Compatibility Lab</title>
+<style>
+  :root { color-scheme: light; color: #172728; background: #eef3f0; font: 16px/1.5 system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { max-width: 1120px; margin: auto; padding: 34px 24px 64px; }
+  a { color: #12604b; text-underline-offset: .18em; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: clamp(2rem, 5vw, 3.6rem); letter-spacing: -.05em; line-height: 1.1; }
+  h2 { margin-bottom: 12px; font-size: 1.25rem; }
+  h3 { font-size: 1rem; }
+  header { display: flex; align-items: end; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+  header p { margin-top: 8px; color: #526765; }
+  nav { display: flex; flex-wrap: wrap; gap: 14px; margin: 18px 0 24px; }
+  section { margin-top: 28px; }
+  .badge { display: inline-block; border-radius: 5px; font-size: .76rem; font-weight: 760; padding: 3px 7px; white-space: nowrap; background: #e8eceb; color: #3a4e4c; }
+  header .badge { font-size: 1rem; padding: 6px 11px; }
+  .PASS, .VERIFIED { color: #115440; background: #d6eee2; }
+  .FAIL, .ERROR, .VERIFICATION_FAILED, .UNKNOWN { color: #8b2b29; background: #ffe2df; }
+  .hero { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: 12px; }
+  .hero article { background: #173d36; color: #f3fcf7; border-radius: 12px; padding: 18px; }
+  .hero article.FAIL { background: #6c302b; }
+  .hero small { color: #d6e9e4; }
+  .amount { display: block; font-size: clamp(1.6rem, 4vw, 2.35rem); font-variant-numeric: tabular-nums; letter-spacing: -.04em; }
+  .timeline { list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 12px; padding: 0; }
+  .timeline li, details, .table { background: white; border: 1px solid #d6e1dd; border-radius: 10px; }
+  .timeline li { padding: 14px; }
+  .timeline code, .wrap { overflow-wrap: anywhere; }
+  time, .meta { color: #526765; font-size: .88rem; }
+  .recovery { padding: 10px 0 0; }
+  .table { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; text-align: left; }
+  th, td { padding: 11px 14px; border-bottom: 1px solid #e5ece9; }
+  tr:last-child td, tr:last-child th { border-bottom: 0; }
+  thead { color: #526765; }
+  details { margin-bottom: 10px; }
+  summary { cursor: pointer; padding: 12px 14px; font-weight: 650; }
+  .evidence { padding: 0 14px 14px; }
+  .evidence img { display: block; width: min(100%, 580px); border: 1px solid #d6e1dd; border-radius: 8px; margin: 10px 0; }
+  pre { overflow: auto; background: #f0f5f2; padding: 12px; border-radius: 6px; }
+  li { margin-bottom: 3px; }
+</style>
+{% set labels = {"baseline": "Baseline quote", "candidate_fresh": "Fresh after publish", "candidate_warm": "Open during publish", "before_rollback": "Canary quote before rollback", "rollback": "Fresh after rollback", "rollback_warm": "Open during rollback"} %}
+<main>
+  <header>
+    <div>
+      <h1>Client Compatibility Lab</h1>
+      <p>{{ report.environment | default(report.candidate) }}{% if report.flag %} · <code>{{ report.flag }}</code>{% endif %}</p>
+    </div>
+    <span class="badge {{ report.status }}">{{ report.status }}</span>
+  </header>
+  <nav aria-label="Evidence">
+    {% if report.flagsmith_dashboard %}<a href="{{ report.flagsmith_dashboard }}">Open Flagsmith dashboard</a>{% endif %}
+    <a href="report.json">Run JSON</a>
+    {% if report.candidate_sha256 %}<a href="candidate.yml">Candidate YAML</a>{% endif %}
+    {% if report.baseline_sha256 %}<a href="baseline.yml">Baseline YAML</a><a href="clients.yml">Client manifest</a>{% endif %}
+  </nav>
+  {% if report.error %}<p class="wrap"><strong>Run error.</strong> {{ report.error }}</p>{% endif %}
+
+  {% set canary = report.cases | selectattr("cohort", "equalto", "canary") | first %}
+  {% if canary is defined and canary.steps.candidate_warm is defined %}
+  <section aria-labelledby="canary">
+    <h2 id="canary">{{ canary.build_version }} · Canary checkout</h2>
+    <div class="hero">
+      {% for key in ("candidate_fresh", "candidate_warm", "rollback", "rollback_warm") %}
+      {% set step = canary.steps.get(key, {}) %}
+      {% if step.receipt is defined and step.receipt.charged_total_cents is number %}
+      <article class="{{ step.status }}">
+        <small>{{ labels[key] }}</small>
+        <strong class="amount">{{ step.displayed_total_before_submit }} → {{ step.receipt.charged_total_cents | money }}</strong>
+        <small>Displayed total → Order receipt</small>
+      </article>
+      {% endif %}
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  {% if report.revisions %}
+  <section aria-labelledby="timeline">
+    <h2 id="timeline">Flagsmith revision history</h2>
+    {% if report.segment %}
+    {% set conditions = report.segment.conditions %}
+    <p class="meta">Canary rule · {{ conditions[0].property }} ≥ {{ conditions[0].value.split(':')[0] }} and {{ conditions[1].value }}% of identities</p>
+    {% endif %}
+    <ol class="timeline">
+      {% for phase, revision in report.revisions.items() %}
+      <li>
+        <h3>{{ phase | capitalize }}</h3>
+        <code>{{ revision.uuid }}</code><br>
+        <time datetime="{{ revision.live_from }}">{{ revision.live_from }}</time><br>
+        {% if revision.verified %}<span class="badge VERIFIED">Readback verified</span>{% endif %}
+      </li>
+      {% endfor %}
+    </ol>
+    <p class="recovery"><strong>Sandbox recovery</strong> <span class="badge {{ report.recovery.status }}">{{ report.recovery.status | replace('_', ' ') }}</span>{% if report.recovery.trigger %} · {{ report.recovery.trigger }}{% endif %}</p>
+    {% if report.recovery.error %}<p class="wrap">{{ report.recovery.error }}</p>{% endif %}
+  </section>
+  {% endif %}
+
+  {% if report.cases %}
+  <section aria-labelledby="matrix">
+    <h2 id="matrix">Replay results</h2>
+    <div class="table">
+      <table>
+        {% set columns = ("baseline", "candidate_fresh", "candidate_warm", "rollback", "rollback_warm") %}
+        <thead><tr><th scope="col">Build and cohort</th>{% for key in columns %}<th scope="col">{{ labels[key] }}</th>{% endfor %}</tr></thead>
+        <tbody>
+        {% for case in report.cases %}
+        <tr><th scope="row">{{ case.build_version }} · {{ case.cohort | replace('-', ' ') }}</th>
+          {% for key in columns %}
+          {% set step = case.steps.get(key) %}
+          <td>{% if step %}<a class="badge {{ step.status }}" href="#{{ case.id }}-{{ key }}">{{ step.status }}</a>{% else %}—{% endif %}</td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  <section aria-labelledby="details">
+    <h2 id="details">Browser evidence</h2>
+    {% for case in report.cases %}
+    {% for key, step in case.steps.items() %}
+    <details id="{{ case.id }}-{{ key }}"{% if step.status != "PASS" %} open{% endif %}>
+      <summary>{{ case.build_version }} · {{ case.cohort | replace('-', ' ') }} · {{ labels[key] }} <span class="badge {{ step.status }}">{{ step.status }}</span></summary>
+      <div class="evidence">
+        <p class="meta wrap">Build SHA-256 <code>{{ case.build_sha256 }}</code><br>
+          Synthetic identity <code>{{ case.identity }}</code><br>
+          Live Flagsmith revision <code>{{ step.revision_uuid }}</code>
+        </p>
+        {% if step.error %}<p class="wrap">{{ step.error }}</p>{% endif %}
+        {% if step.artifact_error %}<p class="wrap">{{ step.artifact_error }}</p>{% endif %}
+        {% if step.screenshot %}<a href="{{ step.screenshot }}"><img src="{{ step.screenshot }}" alt="{{ labels[key] }} screenshot for {{ case.id }}" loading="lazy"></a>{% endif %}
+        {% if step.trace %}<a href="{{ step.trace }}">Download Playwright trace</a>{% endif %}
+        <ul>
+        {% for check in step.checks %}
+          <li><strong>{{ "Pass" if check.passed else "Fail" }}</strong> — {{ check.label }}
+            {% if not check.passed %}<br>Expected <code>{{ check.expected | tojson }}</code> · Observed <code>{{ check.actual | tojson }}</code>{% endif %}
+          </li>
+        {% endfor %}
+        </ul>
+        {% if step.quote %}<h3>Quote HTTP response</h3><pre>{{ step.quote | tojson(indent=2) }}</pre>{% endif %}
+        {% if step.receipt %}<h3>Order HTTP response</h3><pre>{{ step.receipt | tojson(indent=2) }}</pre>{% endif %}
+      </div>
+    </details>
+    {% endfor %}
+    {% endfor %}
+  </section>
+  {% endif %}
+</main>
+</html>

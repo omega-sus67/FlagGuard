@@ -1,0 +1,599 @@
+"""Rehearse an existing Flagsmith flag with observed remote SDK evaluations."""
+
+import asyncio
+import json
+import os
+import shlex
+import signal
+import subprocess
+from contextlib import AsyncExitStack
+from copy import deepcopy
+from pathlib import Path
+from uuid import uuid4
+
+from flagsmith import Flagsmith
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from playwright.async_api import async_playwright
+
+from .existing_flagsmith import (
+    authenticate,
+    prepare_existing,
+    publish_snapshot,
+    verify_snapshot,
+)
+from .external import make_session, same_document, wait_for_app
+from .flagsmith_lab import FlagsmithLab, LabError, json_bytes
+from .models import digest, read_input
+from .observer import EvaluationObserver
+from .rehearsal import EnvironmentDocument
+from .runner import serve
+from .scenario import Scenario, prepare, verify
+
+
+def read_app_state(command, path):
+    env = {**os.environ, "FLAGGUARD_JOURNEY_PATH": path}
+    env.pop("FLAGGUARD_MANAGEMENT_API_KEY", None)
+    completed = subprocess.run(
+        shlex.split(command), check=True, capture_output=True, timeout=15, env=env
+    )
+    return json.loads(completed.stdout)
+
+
+def evaluated(sdk, flag, identity, traits):
+    value = sdk.get_identity_flags(identity, traits, transient=True).get_flag(flag)
+    return {"name": flag, "enabled": value.enabled, "value": value.value}
+
+
+def select_identity(lab, env, candidate, flag, scenario):
+    source_doc = lab.request("GET", env.environment_path + "document/")
+    candidate_doc = lab.request("GET", candidate.environment_path + "document/")
+    # Percentage splits can hash the environment key. Construct the candidate
+    # document for the cloned environment while preserving its other flags.
+    projected = deepcopy(source_doc)
+    feature_id = env.feature_id
+    belongs = lambda item: item["feature"]["id"] == feature_id
+    projected["feature_states"] = [
+        item for item in projected["feature_states"] if not belongs(item)
+    ] + [item for item in candidate_doc["feature_states"] if belongs(item)]
+    candidate_segments = {
+        item["id"]: item for item in candidate_doc["project"]["segments"]
+    }
+    for segment in projected["project"]["segments"]:
+        other = candidate_segments.get(segment["id"], {})
+        segment["feature_states"] = [
+            item for item in segment["feature_states"] if not belongs(item)
+        ] + [item for item in other.get("feature_states", []) if belongs(item)]
+    source_sdk = Flagsmith(
+        offline_mode=True, offline_handler=EnvironmentDocument(source_doc)
+    )
+    candidate_sdk = Flagsmith(
+        offline_mode=True, offline_handler=EnvironmentDocument(projected)
+    )
+    candidates = (
+        [scenario.identity]
+        if scenario.identity is not None
+        else (f"flagguard-witness-{i:04d}" for i in range(1, 1025))
+    )
+    for identity in candidates:
+        baseline = evaluated(source_sdk, flag, identity, scenario.traits)
+        desired = evaluated(candidate_sdk, flag, identity, scenario.traits)
+        if json_bytes(baseline) != json_bytes(desired):
+            return identity, baseline, desired
+    raise LabError(
+        "Could not find an identity affected by the selected flag change. "
+        "Choose traits and an identity that match the intended targeting rule."
+    )
+
+
+def segment_snapshot(lab, project_id, *states):
+    segment_ids = {
+        entry["segment"]["id"]
+        for snapshot in states
+        for entry in snapshot["segment_overrides"]
+    }
+    return {
+        str(segment_id): lab.request(
+            "GET", f"/api/v1/projects/{project_id}/segments/{segment_id}/"
+        )
+        for segment_id in sorted(segment_ids)
+    }
+
+
+def check_segments(lab, project_id, expected, *states):
+    if segment_snapshot(lab, project_id, *states) != expected:
+        raise LabError("A targeting segment changed during the rehearsal")
+
+
+async def take_step(
+    report,
+    phase,
+    revision,
+    page,
+    observer,
+    identity,
+    traits,
+    expected,
+    output,
+    trace,
+    action,
+):
+    result = {
+        "status": "ERROR",
+        "revision_uuid": revision["uuid"],
+        "trace": trace,
+        "expected_evaluation": expected,
+    }
+    report["cases"]["journey"]["steps"][phase] = result
+    start = len(observer.events)
+    value = None
+    try:
+        value = await action(result)
+        observer.require_evaluation(start, identity, traits, expected)
+        result["status"] = "PASS"
+    except AssertionError as error:
+        result.update(status="FAIL", error=str(error) or "Journey assertion failed")
+        try:
+            observer.require_evaluation(start, identity, traits, expected)
+        except LabError as observation_error:
+            result.update(
+                status="ERROR", error=f"{result['error']}; {observation_error}"
+            )
+    except Exception as error:  # noqa: BLE001 - external app and browser may fail
+        result["error"] = f"{type(error).__name__}: {error}"
+    finally:
+        result["observations"] = observer.events[start:]
+        filename = f"{phase}.png"
+        try:
+            await page.screenshot(path=output / filename, timeout=5000)
+            result["screenshot"] = filename
+        except Exception as error:  # noqa: BLE001 - evidence collection
+            result.update(status="ERROR", error=f"Screenshot failed: {error}")
+        print(f"{result['status']:5} {phase}", flush=True)
+    return value if result["status"] == "PASS" else None
+
+
+async def rehearsal(
+    browser,
+    args,
+    lab,
+    env,
+    sdk_key,
+    baseline_state,
+    candidate_state,
+    identity,
+    scenario,
+    observer,
+    report,
+):
+    async with AsyncExitStack() as stack:
+        sdk = Flagsmith(
+            environment_key=sdk_key,
+            api_url=lab.base_url + "/api/v1/",
+            request_timeout_seconds=5,
+        )
+        baseline_revision = report["revisions"]["baseline"]
+        baseline_flag = await asyncio.to_thread(
+            evaluated, sdk, args.flag, identity, scenario.traits
+        )
+        if json_bytes(baseline_flag) != json_bytes(report["expected"]["baseline"]):
+            raise LabError("The cloned baseline evaluates differently from the source")
+
+        async def new_session(name):
+            page = await make_session(
+                stack,
+                browser,
+                args.out,
+                "journey",
+                name,
+                storage_state=args.storage_state,
+            )
+            page.set_default_timeout(scenario.timeout_ms)
+            return page
+
+        async def open_journey(page, result, journey=scenario):
+            values = await prepare(page, args.app_url, identity, journey)
+            result["remembered"] = values
+            return values
+
+        async def complete_journey(page, values, result, journey=scenario):
+            async def record_state(moment):
+                state = result.setdefault("persisted_state", {})
+                state[moment] = await asyncio.to_thread(
+                    read_app_state, args.read_state_command, journey.open
+                )
+
+            checks = await verify(
+                page, values, journey, record_state if args.read_state_command else None
+            )
+            result["checks"] = checks
+            if "expected_state" in journey.after_change.model_fields_set:
+                actual = result["persisted_state"]["after"]
+                expected = journey.after_change.expected_state
+                if json_bytes(actual) != json_bytes(expected):
+                    raise AssertionError(
+                        f"Persisted state after first click: expected {expected!r}, got {actual!r}"
+                    )
+            failed = [check for check in checks if not check["passed"]]
+            if failed:
+                check = failed[0]
+                raise AssertionError(
+                    f"{check['selector']}: expected {check['expected']!r}, got {check['actual']!r}"
+                )
+            return values
+
+        async def fresh_journey(page, result, journey=scenario):
+            # Observe both the initial fetch and completion. A cached default must
+            # not turn a missing evaluation into a passing rehearsal.
+            start = len(observer.events)
+            values = await open_journey(page, result, journey)
+            observer.require_evaluation(start, identity, scenario.traits, expected_flag)
+            start = len(observer.events)
+            try:
+                await complete_journey(page, values, result, journey)
+            except AssertionError:
+                # Attribute a failed completion only when that action also evaluated the flag.
+                observer.require_evaluation(
+                    start, identity, scenario.traits, expected_flag
+                )
+                raise
+            observer.require_evaluation(start, identity, scenario.traits, expected_flag)
+            return values
+
+        expected_flag = baseline_flag
+        control = await new_session("baseline-control")
+        control_scenario = scenario.model_copy(
+            update={"open": scenario.baseline_open or scenario.open}
+        )
+        await take_step(
+            report,
+            "baseline_control",
+            baseline_revision,
+            control,
+            observer,
+            identity,
+            scenario.traits,
+            baseline_flag,
+            args.out,
+            "journey-baseline-control.zip",
+            lambda result: fresh_journey(control, result, control_scenario),
+        )
+        if report["cases"]["journey"]["steps"]["baseline_control"]["status"] != "PASS":
+            report["recovery"]["trigger"] = (
+                "The complete baseline journey blocked publication"
+            )
+            return
+
+        warm = await new_session("warm")
+        values = await take_step(
+            report,
+            "baseline",
+            baseline_revision,
+            warm,
+            observer,
+            identity,
+            scenario.traits,
+            baseline_flag,
+            args.out,
+            "journey-warm.zip",
+            lambda result: open_journey(warm, result),
+        )
+        await asyncio.to_thread(
+            verify_snapshot, lab, env, baseline_state, baseline_revision
+        )
+        if report["cases"]["journey"]["steps"]["baseline"]["status"] != "PASS":
+            report["recovery"]["trigger"] = "Baseline checks blocked publication"
+            return
+
+        token = uuid4().hex
+        await warm.evaluate(
+            "(token) => { globalThis.__flagguard_document = token; }", token
+        )
+        candidate_tab = None
+        candidate_values = None
+        published = False
+        try:
+            check_segments(
+                lab,
+                env.project_id,
+                report["_segments"],
+                baseline_state,
+                candidate_state,
+            )
+            revision = await asyncio.to_thread(
+                publish_snapshot, lab, env, baseline_revision, candidate_state
+            )
+            report["revisions"]["candidate"] = revision
+            published = True
+            expected_flag = await asyncio.to_thread(
+                evaluated, sdk, args.flag, identity, scenario.traits
+            )
+            if json_bytes(expected_flag) != json_bytes(report["expected"]["candidate"]):
+                raise LabError(
+                    "The cloned candidate evaluates differently from the candidate environment"
+                )
+
+            fresh = await new_session("fresh")
+            await take_step(
+                report,
+                "candidate_fresh",
+                revision,
+                fresh,
+                observer,
+                identity,
+                scenario.traits,
+                expected_flag,
+                args.out,
+                "journey-fresh.zip",
+                lambda result: fresh_journey(fresh, result),
+            )
+
+            async def warm_action(result):
+                await same_document(warm, token)
+                response = await complete_journey(warm, values, result)
+                await same_document(warm, token)
+                return response
+
+            await take_step(
+                report,
+                "candidate_warm",
+                revision,
+                warm,
+                observer,
+                identity,
+                scenario.traits,
+                expected_flag,
+                args.out,
+                "journey-warm.zip",
+                warm_action,
+            )
+            candidate_tab = await new_session("candidate-tab")
+            candidate_values = await take_step(
+                report,
+                "before_rollback",
+                revision,
+                candidate_tab,
+                observer,
+                identity,
+                scenario.traits,
+                expected_flag,
+                args.out,
+                "journey-candidate-tab.zip",
+                lambda result: open_journey(candidate_tab, result),
+            )
+            candidate_token = uuid4().hex
+            await candidate_tab.evaluate(
+                "(token) => { globalThis.__flagguard_document = token; }",
+                candidate_token,
+            )
+            await asyncio.to_thread(
+                verify_snapshot, lab, env, candidate_state, revision
+            )
+            check_segments(
+                lab,
+                env.project_id,
+                report["_segments"],
+                baseline_state,
+                candidate_state,
+            )
+        finally:
+            if published:
+                report["recovery"]["status"] = "ERROR"
+                try:
+                    await asyncio.to_thread(
+                        verify_snapshot, lab, env, candidate_state, revision
+                    )
+                    rollback = await asyncio.to_thread(
+                        publish_snapshot, lab, env, revision, baseline_state
+                    )
+                    report["revisions"]["rollback"] = rollback
+                    report["recovery"]["status"] = "RESTORED"
+                except Exception as error:
+                    report["recovery"]["error"] = f"{type(error).__name__}: {error}"
+                    raise
+            else:
+                report["recovery"]["status"] = "UNKNOWN"
+
+        rollback = report["revisions"]["rollback"]
+        expected_flag = await asyncio.to_thread(
+            evaluated, sdk, args.flag, identity, scenario.traits
+        )
+        if json_bytes(expected_flag) != json_bytes(baseline_flag):
+            raise LabError("The restored flag does not evaluate to the baseline")
+
+        fresh = await new_session("rollback")
+        await take_step(
+            report,
+            "rollback",
+            rollback,
+            fresh,
+            observer,
+            identity,
+            scenario.traits,
+            expected_flag,
+            args.out,
+            "journey-rollback.zip",
+            lambda result: fresh_journey(fresh, result),
+        )
+        if candidate_values is not None:
+
+            async def rollback_action(result):
+                await same_document(candidate_tab, candidate_token)
+                response = await complete_journey(
+                    candidate_tab, candidate_values, result
+                )
+                await same_document(candidate_tab, candidate_token)
+                return response
+
+            await take_step(
+                report,
+                "rollback_warm",
+                rollback,
+                candidate_tab,
+                observer,
+                identity,
+                scenario.traits,
+                expected_flag,
+                args.out,
+                "journey-candidate-tab.zip",
+                rollback_action,
+            )
+        else:
+            report["cases"]["journey"]["steps"]["rollback_warm"] = {
+                "status": "ERROR",
+                "revision_uuid": rollback["uuid"],
+                "error": "Candidate journey did not open successfully",
+            }
+        await asyncio.to_thread(verify_snapshot, lab, env, baseline_state, rollback)
+        check_segments(
+            lab, env.project_id, report["_segments"], baseline_state, candidate_state
+        )
+        report["recovery"]["status"] = (
+            "VERIFIED"
+            if all(
+                report["cases"]["journey"]["steps"][name]["status"] == "PASS"
+                for name in ("rollback", "rollback_warm")
+            )
+            else "VERIFICATION_FAILED"
+        )
+
+
+async def execute(lab, args, scenario, report):
+    _, candidate, env, baseline_state, candidate_state = await asyncio.to_thread(
+        prepare_existing, lab, args.source_env, args.candidate_env, args.flag, report
+    )
+    baseline_bytes = json_bytes(baseline_state)
+    candidate_bytes = json_bytes(candidate_state)
+    (args.out / "baseline.json").write_bytes(baseline_bytes)
+    (args.out / "candidate.json").write_bytes(candidate_bytes)
+    report.update(
+        baseline_sha256=digest(baseline_bytes),
+        candidate_sha256=digest(candidate_bytes),
+        change={"baseline": baseline_state, "candidate": candidate_state},
+    )
+    # The project segments are shared by the original and cloned environments.
+    report["_segments"] = segment_snapshot(
+        lab, env.project_id, baseline_state, candidate_state
+    )
+    identity, baseline, desired = await asyncio.to_thread(
+        select_identity, lab, env, candidate, args.flag, scenario
+    )
+    report["expected"] = {"baseline": baseline, "candidate": desired}
+    report["cases"] = {
+        "journey": {
+            "identity": identity,
+            "app_version": scenario.traits.get("app_version", "not supplied"),
+            "traits": scenario.traits,
+            "steps": {},
+        }
+    }
+
+    sdk_key = env.key
+    if args.sdk_key_type == "server":
+        sdk_key = lab.request(
+            "POST", env.environment_path + "api-keys/", {"name": "FlagGuard rehearsal"}
+        )["key"]
+    observer = EvaluationObserver(lab.base_url, sdk_key, args.flag)
+    try:
+        async with serve(observer.app) as proxy_url:
+            command = shlex.split(args.app_command)
+            if not command:
+                raise LabError("App command is empty")
+            variables = {
+                **os.environ,
+                "FLAGSMITH_ENVIRONMENT_KEY": sdk_key,
+                "FLAGSMITH_API_URL": proxy_url + "/api/v1/",
+                "FLAGGUARD_IDENTITY": identity,
+                "FLAGGUARD_TRAITS": json.dumps(scenario.traits, sort_keys=True),
+            }
+            variables.pop("FLAGGUARD_APP_VERSION", None)
+            if "app_version" in scenario.traits:
+                variables["FLAGGUARD_APP_VERSION"] = str(scenario.traits["app_version"])
+            # Management credentials are only for the orchestrator.
+            variables.pop("FLAGGUARD_MANAGEMENT_API_KEY", None)
+            with (args.out / "app.log").open("w") as log:
+                process = await asyncio.to_thread(
+                    subprocess.Popen,
+                    command,
+                    env=variables,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    await wait_for_app(args.app_url, process)
+                    async with async_playwright() as playwright:
+                        browser = await playwright.chromium.launch()
+                        try:
+                            await rehearsal(
+                                browser,
+                                args,
+                                lab,
+                                env,
+                                sdk_key,
+                                baseline_state,
+                                candidate_state,
+                                identity,
+                                scenario,
+                                observer,
+                                report,
+                            )
+                            if process.poll() is not None:
+                                raise LabError(
+                                    "The app exited during the rehearsal; see app.log"
+                                )
+                        finally:
+                            await browser.close()
+                finally:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await asyncio.to_thread(process.wait, 5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    await asyncio.to_thread(process.wait)
+    finally:
+        await observer.close()
+
+
+def run_existing(args):
+    args.out.mkdir(parents=True, exist_ok=False)
+    report = {"status": "ERROR", "mode": "existing", "cases": {}}
+    try:
+        scenario, content = read_input(args.scenario, Scenario)
+        if (
+            "expected_state" in scenario.after_change.model_fields_set
+            and not args.read_state_command
+        ):
+            raise LabError("expected_state requires --read-state-command")
+        report["scenario_sha256"] = digest(content)
+        (args.out / "scenario.yml").write_bytes(content)
+        with FlagsmithLab(args.flagsmith_url, args.state_dir) as lab:
+            authenticate(lab, os.environ.get("FLAGGUARD_MANAGEMENT_API_KEY"))
+            asyncio.run(execute(lab, args, scenario, report))
+        steps = report["cases"]["journey"]["steps"]
+        statuses = {step["status"] for step in steps.values()}
+        report["status"] = (
+            "ERROR" if "ERROR" in statuses else "FAIL" if "FAIL" in statuses else "PASS"
+        )
+    except Exception as error:  # noqa: BLE001 - external app and config can fail
+        report.update(status="ERROR", error=f"{type(error).__name__}: {error}")
+    report.pop("_segments", None)
+    (args.out / "report.json").write_bytes(json_bytes(report) + b"\n")
+    templates = Environment(
+        loader=FileSystemLoader(Path(__file__).parent),
+        autoescape=select_autoescape(["html"]),
+    )
+    (args.out / "index.html").write_text(
+        templates.get_template("journey_report.html").render(report=report),
+        encoding="utf-8",
+    )
+    if report.get("error"):
+        print(f"{report['status']} {report['error']}")
+    print(f"{report['status']} {args.out / 'index.html'}")
+    return {"PASS": 0, "FAIL": 1, "ERROR": 2}[report["status"]]

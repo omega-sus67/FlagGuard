@@ -1,0 +1,75 @@
+{
+  "repo": "https://github.com/EddieHubCommunity/HealthCheck.git",
+  "commit": "c92d0141ff1290dfaa326099281ef6bebbd9e736",
+  "flag": "optionalchecks",
+  "candidates": {
+    "unsafe": {
+      "status": "FAIL",
+      "exit_code": 1,
+      "baseline_save": {
+        "after": [
+          "defaultBranch"
+        ],
+        "before": [
+          "defaultBranch"
+        ]
+      },
+      "stale_tab_save": {
+        "after": [],
+        "before": [
+          "defaultBranch"
+        ]
+      },
+      "saved_before": [
+        "defaultBranch"
+      ],
+      "saved_after": [],
+      "steps": {
+        "baseline": "PASS",
+        "baseline_control": "PASS",
+        "before_rollback": "PASS",
+        "candidate_fresh": "FAIL",
+        "candidate_warm": "PASS",
+        "rollback": "PASS",
+        "rollback_warm": "FAIL"
+      },
+      "flag_state_restored": true
+    },
+    "corrected": {
+      "status": "PASS",
+      "exit_code": 0,
+      "baseline_save": {
+        "after": [
+          "defaultBranch"
+        ],
+        "before": [
+          "defaultBranch"
+        ]
+      },
+      "stale_tab_save": {
+        "after": [
+          "defaultBranch"
+        ],
+        "before": [
+          "defaultBranch"
+        ]
+      },
+      "saved_before": [
+        "defaultBranch"
+      ],
+      "saved_after": [
+        "defaultBranch"
+      ],
+      "steps": {
+        "baseline": "PASS",
+        "baseline_control": "PASS",
+        "before_rollback": "PASS",
+        "candidate_fresh": "PASS",
+        "candidate_warm": "PASS",
+        "rollback": "PASS",
+        "rollback_warm": "PASS"
+      },
+      "flag_state_restored": true
+    }
+  }
+}

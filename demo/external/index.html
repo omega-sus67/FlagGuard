@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Delivery checkout</title>
+<style>
+  :root { color: #172834; background: #edf3f2; font: 16px system-ui, sans-serif; }
+  body { margin: 0; }
+  main { background: #fff; max-width: 380px; margin: 32px auto; padding: 24px; border: 1px solid #cddedb; border-radius: 12px; }
+  h1 { font-size: 1.6rem; margin: 0; }
+  p { margin: 8px 0; }
+  #build-version { color: #4a6468; }
+  dl { margin: 22px 0 18px; }
+  dl div { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #deebe8; }
+  dd { font-weight: 650; }
+  button { width: 100%; background: #17634f; color: white; border: 0; border-radius: 6px; padding: 11px; font: inherit; font-weight: 650; cursor: pointer; }
+  button:disabled { background: #e3ecea; color: #4a6468; cursor: default; }
+  #order-status { color: #17634f; font-weight: 650; }
+  #checkout-error { color: #922d2d; }
+  @media (max-width: 470px) { main { margin: 14px; } }
+</style>
+<body>
+  <main id="checkout-view">
+    <h1>Delivery checkout</h1>
+    <p id="build-version"></p>
+    <dl>
+      <div><dt>Basket</dt><dd id="basket"></dd></div>
+      <div><dt>Delivery fee</dt><dd id="delivery-fee"></dd></div>
+      <div><dt>Quoted total</dt><dd id="quote-total"></dd></div>
+    </dl>
+    <button id="place-order" disabled>Place sandbox order</button>
+    <p id="order-status" role="status" hidden></p>
+    <p id="checkout-error" role="alert" hidden></p>
+  </main>
+  <script type="module">
+    import { version, readDeliveryFee } from "./build.js";
+
+    const find = (id) => document.getElementById(id);
+    const money = (cents) => new Intl.NumberFormat("en-US", {
+      style: "currency", currency: "USD"
+    }).format(cents / 100);
+    const button = find("place-order");
+    const errorStatus = find("checkout-error");
+    find("build-version").textContent = `Client ${version}`;
+
+    async function request(path, body) {
+      const response = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client-Version": version },
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) throw new Error(`Checkout request failed (${response.status})`);
+      return response.json();
+    }
+
+    function showError(error) {
+      errorStatus.textContent = error.message;
+      errorStatus.hidden = false;
+    }
+
+    try {
+      const quote = await request("/api/quotes");
+      const fee = readDeliveryFee(quote.evaluation.config);
+      if (!Number.isSafeInteger(fee) || fee < 0) throw new Error("Invalid delivery fee");
+      find("basket").textContent = money(quote.basket_cents);
+      find("delivery-fee").textContent = money(fee);
+      find("quote-total").textContent = money(quote.basket_cents + fee);
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        errorStatus.hidden = true;
+        try {
+          const receipt = await request("/api/orders", { quote_id: quote.quote_id });
+          const status = find("order-status");
+          status.textContent = `Order placed · Charged ${money(receipt.charged_total_cents)}`;
+          status.hidden = false;
+        } catch (error) {
+          showError(error);
+          button.disabled = false;
+        }
+      });
+      button.disabled = false;
+    } catch (error) {
+      showError(error);
+    } finally {
+      find("checkout-view").dataset.ready = "true";
+    }
+  </script>
+</body>
+</html>

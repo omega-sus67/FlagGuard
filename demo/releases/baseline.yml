@@ -1,0 +1,3 @@
+flag: checkout_release_config
+enabled: true
+default: {delivery_fee_cents: 499, quote_policy: hold}

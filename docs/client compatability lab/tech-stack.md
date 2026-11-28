@@ -1,5 +1,28 @@
 # Client Compatibility Lab Technical Stack and Architecture
 
+## Rollout rehearsal
+
+The Python `rehearse` command runs a single feature through three Flagsmith revisions. The existing `run` command still provides the payload compatibility checks described below.
+
+```mermaid
+flowchart LR
+    YAML["Baseline, candidate and client manifest"] --> CLI["Python rehearsal"]
+    CLI -->|"Publish and read back revisions"| FM["Self-hosted Flagsmith"]
+    FM -->|"Environment document"| SDK["Flagsmith Python SDK"]
+    SDK -->|"Canary and holdback identities"| CLI
+    CLI -->|"Open, hold and submit checkouts"| PW["Playwright and frozen builds"]
+    PW -->|"Quote and order requests"| API["FastAPI sandbox"]
+    API -->|"Evaluate identity and version trait"| FM
+    API -->|"Quote and order receipt"| PW
+    PW --> REPORT["HTML, JSON, screenshots and traces"]
+    CLI -->|"Revision and rule evidence"| REPORT
+    REPORT --> CI["CI dry-run gate"]
+```
+
+The SDK reads the environment document once to select test identities. Every quote and order then reads the live flag remotely with transient traits. Open Chromium contexts survive the candidate publication and rollback. The gateway stores each quote by its synthetic identity and version and returns an idempotent receipt. The report uses the browser network response to verify amounts and uses the Management API to verify the state, segment rule, and revision chain.
+
+[Run the rehearsal](../../README.md) · [Demo storyboard](demo.md)
+
 The lab has two execution paths. The runner seeds Flagsmith from a versioned candidate. The actual client builds fetch settings through a thin FastAPI gateway and render checkout. Playwright observes what those builds received and did. The report ties that evidence to the candidate file and client archives.
 
 [Product idea](idea.md) · [Execution plan](execution-plan.md) · [Demo storyboard](demo.md)

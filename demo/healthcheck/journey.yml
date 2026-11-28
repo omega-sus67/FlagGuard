@@ -1,0 +1,18 @@
+open: /account/repo/settings/flagguard-sample
+baseline_open: /account/repo/settings/flagguard-sample-control
+identity: flagguard-reviewer
+traits:
+  isMaintainer: false
+timeout_ms: 45000
+before_change:
+  wait: 'legend:text-is("Hide these checks")'
+  remember:
+    section: 'legend:text-is("Hide these checks")'
+after_change:
+  expected_state: [defaultBranch]
+  wait_after_first_click: 'a:text-is("Settings")'
+  click:
+    - 'button:text-is("SAVE")'
+    - 'a:text-is("Settings")'
+  expect:
+    'div.relative:has(#defaultBranch:checked) label': Default Branch

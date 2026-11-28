@@ -7,9 +7,10 @@ source = demo / "client"
 output = demo / "builds"
 output.mkdir(exist_ok=True)
 
-for parser in sorted(source.glob("v*.js")):
-    archive = output / f"checkout-{parser.stem}.zip"
-    with ZipFile(archive, "w") as build:
-        build.writestr(ZipInfo("index.html"), (source / "index.html").read_bytes())
-        build.writestr(ZipInfo("build.js"), parser.read_bytes())
-    print(archive.name, sha256(archive.read_bytes()).hexdigest())
+for page, name in (("index.html", "checkout"), ("rehearsal.html", "rehearsal")):
+    for parser in sorted(source.glob("v*.js")):
+        archive = output / f"{name}-{parser.stem}.zip"
+        with ZipFile(archive, "w") as build:
+            build.writestr(ZipInfo("index.html"), (source / page).read_bytes())
+            build.writestr(ZipInfo("build.js"), parser.read_bytes())
+        print(archive.name, sha256(archive.read_bytes()).hexdigest())

@@ -1,0 +1,10 @@
+flag: checkout_release_config
+enabled: true
+default: {delivery_fee_cents: 499, quote_policy: hold}
+override:
+  rule:
+    trait: app_version
+    operator: "SemVer >="
+    value: "2.0.0"
+  percentage: 25
+  payload: {delivery: {fee_cents: 799}, quote_policy: hold}

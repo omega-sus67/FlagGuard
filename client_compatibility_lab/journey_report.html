@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FlagGuard journey report</title>
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; color: #20312d; background: #eff4f1 }
+a { color: #145d49 } section, details { background: white; border: 1px solid #d5e0da; border-radius: 8px; padding: 1rem; margin: 1rem 0 }
+.PASS, .VERIFIED { color: #126342 } .FAIL, .ERROR, .VERIFICATION_FAILED { color: #a32725 }
+table { width: 100%; border-collapse: collapse } td, th { text-align: left; padding: .5rem; border-bottom: 1px solid #d5e0da }
+pre { overflow: auto } img { max-width: 100%; width: 600px } code { overflow-wrap: anywhere }
+</style>
+<h1>FlagGuard journey report</h1>
+<p><strong class="{{ report.status }}">{{ report.status }}</strong> · {{ report.environment | default("Setup incomplete") }}</p>
+<p><a href="report.json">JSON</a> · <a href="app.log">Application log</a>{% if report.flagsmith_dashboard %} · <a href="{{ report.flagsmith_dashboard }}">Flagsmith</a>{% endif %}</p>
+{% if report.error %}<p>{{ report.error }}</p>{% endif %}
+{% if report.recovery %}<p>Recovery <strong class="{{ report.recovery.status }}">{{ report.recovery.status }}</strong>{% if report.recovery.error %} · {{ report.recovery.error }}{% endif %}</p>{% endif %}
+{% if report.source %}<p>Source {{ report.source.name }} · Candidate {{ report.candidate.name }} · Flag <code>{{ report.flag }}</code></p>{% endif %}
+{% if report.mode == 'existing' and report.cases and report.cases.journey.steps.rollback_warm %}
+{% set steps = report.cases.journey.steps %}
+<section><h2>What happened after rollback?</h2>
+<p>Fresh tab <strong class="{{ steps.rollback.status }}">{{ steps.rollback.status }}</strong> · Tab opened before rollback <strong class="{{ steps.rollback_warm.status }}">{{ steps.rollback_warm.status }}</strong></p>
+{% if steps.rollback_warm.persisted_state %}
+<table><thead><tr><th>Application state</th><th>Before first click</th><th>After first click</th></tr></thead><tbody>
+{% for name, label in [('baseline_control', 'Original release'), ('rollback', 'Fresh tab after rollback'), ('rollback_warm', 'Tab opened before rollback')] %}
+{% set state = steps[name].persisted_state %}
+{% if state is defined %}
+<tr><th>{{ label }}</th>{% for moment in ['before', 'after'] %}<td><code>{{ state[moment] | tojson if moment in state else 'Unavailable' }}</code></td>{% endfor %}</tr>
+{% endif %}{% endfor %}</tbody></table>{% endif %}
+{% if report.revisions.rollback and report.revisions.rollback.verified %}<p>Flagsmith restored and verified revision <code>{{ report.revisions.rollback.uuid }}</code>.</p>{% endif %}
+</section>{% endif %}
+{% if report.change %}
+<section><h2>Flag change</h2><details><summary>Inspect baseline and candidate snapshots</summary>
+<h3>Baseline</h3><pre>{{ report.change.baseline | tojson(indent=2) }}</pre>
+<h3>Candidate</h3><pre>{{ report.change.candidate | tojson(indent=2) }}</pre>
+</details></section>
+{% endif %}
+{% if report.revisions %}
+<section><h2>Flagsmith revisions</h2>
+{% for name, revision in report.revisions.items() %}<p>{{ name }} · <code>{{ revision.uuid }}</code> · {{ revision.live_from }}</p>{% endfor %}
+</section>
+{% endif %}
+{% if report.cases %}
+<section><h2>Journey results</h2>
+<table><thead><tr><th>Cohort</th><th>Phase</th><th>Result</th><th>Revision</th></tr></thead><tbody>
+{% for cohort, case in report.cases.items() %}{% for name, step in case.steps.items() %}
+<tr><td>{{ cohort }}</td><td>{{ name }}</td><td class="{{ step.status }}">{{ step.status }}</td><td><code>{{ step.revision_uuid }}</code></td></tr>
+{% endfor %}{% endfor %}</tbody></table></section>
+{% for cohort, case in report.cases.items() %}
+<section><h2>{{ cohort | capitalize }}</h2><p>Identity <code>{{ case.identity }}</code> · Version {{ case.app_version }}</p>
+{% for name, step in case.steps.items() %}
+<details{% if step.status != "PASS" %} open{% endif %}>
+<summary>{{ name }} · <strong class="{{ step.status }}">{{ step.status }}</strong></summary>
+{% if step.error %}<p>{{ step.error }}</p>{% endif %}
+{% if step.remembered %}<h3>Remembered values</h3><pre>{{ step.remembered | tojson(indent=2) }}</pre>{% endif %}
+{% if step.persisted_state %}<h3>Application state around the first click</h3><pre>{{ step.persisted_state | tojson(indent=2) }}</pre>{% endif %}
+{% if step.checks %}
+<h3>Journey checks</h3>
+<table><thead><tr><th>Selector</th><th>Expected</th><th>Observed</th><th>Result</th></tr></thead><tbody>
+{% for check in step.checks %}
+<tr><td><code>{{ check.selector }}</code></td><td>{{ check.comparison }} {{ check.expected }}</td><td>{{ check.actual }}</td><td class="{{ 'PASS' if check.passed else 'FAIL' }}">{{ 'PASS' if check.passed else 'FAIL' }}</td></tr>
+{% endfor %}
+</tbody></table>
+{% endif %}
+{% if step.expected_evaluation %}<h3>Expected Flagsmith evaluation</h3><pre>{{ step.expected_evaluation | tojson(indent=2) }}</pre>{% endif %}
+{% if step.observations %}<h3>App's observed Flagsmith requests</h3><pre>{{ step.observations | tojson(indent=2) }}</pre>{% endif %}
+{% if step.trace %}<p><a href="{{ step.trace }}">Browser trace</a></p>{% endif %}
+{% if step.screenshot %}<a href="{{ step.screenshot }}"><img src="{{ step.screenshot }}" alt="{{ cohort }} {{ name }} screenshot"></a>{% endif %}
+</details>
+{% endfor %}
+</section>
+{% endfor %}
+{% endif %}
+{% if report.evaluations %}<section><h2>Flagsmith evaluations</h2><pre>{{ report.evaluations | tojson(indent=2) }}</pre></section>{% endif %}
+</html>

@@ -1,13 +1,24 @@
 name: Client compatibility
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
     inputs:
       candidate:
         description: Candidate to test
         type: choice
-        default: fixed
+        default: existing-honor-quote
         options:
+          - healthcheck-unsafe
+          - healthcheck-corrected
+          - existing-honor-quote
+          - existing-reprice
+          - journey-honor-quote
+          - journey-reprice
+          - honor-quote
+          - reprice
           - bad
           - fixed
           - legacy-only
@@ -19,7 +30,7 @@ jobs:
   compatibility:
     name: Run compatibility cases
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -27,15 +38,66 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v6
+        if: github.event_name != 'workflow_dispatch' || startsWith(inputs.candidate, 'healthcheck-')
+        with:
+          node-version: "24"
       - run: uv sync --frozen
+      - run: uv run --frozen python -m unittest discover -s tests
       - run: uv run --frozen playwright install --with-deps chromium
       - run: docker compose up -d --wait --wait-timeout 180
       - name: Test candidate in Chromium
         env:
-          CANDIDATE: ${{ inputs.candidate }}
+          CANDIDATE: ${{ inputs.candidate || 'healthcheck-both' }}
         run: |
-          uv run --frozen python -m client_compatibility_lab run \
-            --candidate "demo/candidates/${CANDIDATE}.yml" --out artifacts/run
+          case "$CANDIDATE" in
+            healthcheck-both)
+              uv run --frozen python -m demo.healthcheck.run --out artifacts/healthcheck
+              cp -R artifacts/healthcheck/corrected artifacts/run
+              cp artifacts/healthcheck/summary.json artifacts/run/healthcheck-summary.json
+              ;;
+            healthcheck-unsafe|healthcheck-corrected)
+              RELEASE="${CANDIDATE#healthcheck-}"
+              EXIT=0
+              uv run --frozen python -m demo.healthcheck.run \
+                --candidate "$RELEASE" --out artifacts/healthcheck || EXIT=$?
+              if [ -d "artifacts/healthcheck/$RELEASE" ]; then
+                mv "artifacts/healthcheck/$RELEASE" artifacts/run
+                if [ -f artifacts/healthcheck/summary.json ]; then
+                  cp artifacts/healthcheck/summary.json artifacts/run/healthcheck-summary.json
+                fi
+              fi
+              exit "$EXIT"
+              ;;
+            existing-honor-quote|existing-reprice)
+              RELEASE="${CANDIDATE#existing-}"
+              uv run --frozen python -m demo.run_existing \
+                --candidate "$RELEASE" --out artifacts/run
+              ;;
+            journey-honor-quote|journey-reprice)
+              RELEASE="${CANDIDATE#journey-}"
+              uv run --frozen python -m client_compatibility_lab journey \
+                --candidate "demo/releases/${RELEASE}.yml" \
+                --journey demo/external/journey.py \
+                --app-command 'uvicorn demo.external.app:app --host 127.0.0.1 --port 8101' \
+                --app-url http://127.0.0.1:8101 --version 2.0.0 --out artifacts/run
+              ;;
+            honor-quote|reprice)
+              uv run --frozen python -m client_compatibility_lab rehearse \
+                --candidate "demo/releases/${CANDIDATE}.yml" --out artifacts/run
+              ;;
+            *)
+              uv run --frozen python -m client_compatibility_lab run \
+                --candidate "demo/candidates/${CANDIDATE}.yml" --out artifacts/run
+              ;;
+          esac
+      - name: Upload HealthCheck comparison
+        if: always() && github.event_name != 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: healthcheck-comparison
+          path: artifacts/healthcheck/
+          if-no-files-found: ignore
       - name: Upload browser evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -63,8 +125,112 @@ jobs:
 
           evidence = Path("evidence")
           report = json.loads((evidence / "report.json").read_bytes())
-          digest = hashlib.sha256((evidence / "candidate.yml").read_bytes()).hexdigest()
-          if report["status"] != "PASS" or digest != report["candidate_sha256"]:
-              raise SystemExit("The candidate does not match a passing compatibility report")
-          print(f"Dry-run promotion accepted candidate {digest}")
+          if report["status"] != "PASS":
+              raise SystemExit("Require a passing compatibility report")
+
+          def verify_input(filename, key):
+              digest = hashlib.sha256((evidence / filename).read_bytes()).hexdigest()
+              if digest != report[key]:
+                  raise SystemExit(f"Evidence digest mismatch for {filename}")
+
+          if report.get("mode") == "existing":
+              verify_input("scenario.yml", "scenario_sha256")
+              verify_input("baseline.json", "baseline_sha256")
+              verify_input("candidate.json", "candidate_sha256")
+              baseline, candidate, rollback = (
+                  report["revisions"][stage] for stage in ("baseline", "candidate", "rollback")
+              )
+              if (
+                  report["recovery"]["status"] != "VERIFIED"
+                  or not all(r["verified"] for r in (baseline, candidate, rollback))
+                  or baseline["state_sha256"] != report["baseline_sha256"]
+                  or candidate["state_sha256"] != report["candidate_sha256"]
+                  or rollback["state_sha256"] != report["baseline_sha256"]
+                  or candidate["previous_version_uuid"] != baseline["uuid"]
+                  or rollback["previous_version_uuid"] != candidate["uuid"]
+              ):
+                  raise SystemExit("Flagsmith revision chain or snapshots did not match")
+              steps = report["cases"]["journey"]["steps"]
+              case = report["cases"]["journey"]
+              def same_json(left, right):
+                  return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+              stages = {
+                  "baseline_control": baseline, "baseline": baseline, "candidate_fresh": candidate,
+                  "candidate_warm": candidate, "before_rollback": candidate,
+                  "rollback": rollback, "rollback_warm": rollback,
+              }
+              for stage, revision in stages.items():
+                  step = steps[stage]
+                  expected_flag = report["expected"][
+                      "candidate" if stage in ("candidate_fresh", "candidate_warm", "before_rollback") else "baseline"
+                  ]
+                  matching = [
+                      event for event in step["observations"]
+                      if event.get("http_status") == 200
+                      and event.get("identity") == case["identity"]
+                      and all(key in event.get("traits", {}) and same_json(event["traits"][key], value) for key, value in case["traits"].items())
+                      and all(key in event.get("flag", {}) and same_json(event["flag"][key], value) for key, value in expected_flag.items())
+                  ]
+                  if (
+                      step["status"] != "PASS"
+                      or step["revision_uuid"] != revision["uuid"]
+                      or step["expected_evaluation"] != expected_flag
+                      or len(matching) < (2 if stage in ("baseline_control", "candidate_fresh", "rollback") else 1)
+                  ):
+                      raise SystemExit(f"Missing observed journey evidence for {stage}")
+              print(f"Dry-run promotion accepted candidate {report['candidate_sha256']}")
+              raise SystemExit(0)
+
+          verify_input("candidate.yml", "candidate_sha256")
+          if "journey_sha256" in report:
+              verify_input("journey.py", "journey_sha256")
+          else:
+              verify_input("clients.yml", "manifest_sha256")
+
+          if "baseline_sha256" in report:
+              verify_input("baseline.yml", "baseline_sha256")
+              baseline, candidate, rollback = (
+                  report["revisions"][stage] for stage in ("baseline", "candidate", "rollback")
+              )
+              if (
+                  report["recovery"]["status"] != "VERIFIED"
+                  or not all(r["verified"] for r in (baseline, candidate, rollback))
+                  or candidate["previous_version_uuid"] != baseline["uuid"]
+                  or rollback["previous_version_uuid"] != candidate["uuid"]
+                  or rollback["state_sha256"] != baseline["state_sha256"]
+              ):
+                  raise SystemExit("The Flagsmith revision chain or rollback was not verified")
+
+              cases = report["cases"]
+              if isinstance(cases, dict):
+                  if set(cases) != {"canary", "holdback"}:
+                      raise SystemExit("Require canary and holdback evidence")
+                  for cohort, case in cases.items():
+                      stages = {
+                          "baseline": baseline, "candidate_fresh": candidate,
+                          "candidate_warm": candidate, "before_rollback": candidate,
+                          "rollback": rollback, "rollback_warm": rollback,
+                      }
+                      for stage, revision in stages.items():
+                          step = case["steps"][stage]
+                          if step["status"] != "PASS" or step["revision_uuid"] != revision["uuid"]:
+                              raise SystemExit(f"Missing passing revision evidence for {cohort} {stage}")
+                  print(f"Dry-run promotion accepted candidate {report['candidate_sha256']}")
+                  raise SystemExit(0)
+              if {case["cohort"] for case in cases} != {
+                  "canary", "holdback", "legacy", "missing-version"
+              }:
+                  raise SystemExit("Require browser evidence for every cohort")
+              for case in cases:
+                  stages = {
+                      "baseline": baseline, "candidate_fresh": candidate,
+                      "candidate_warm": candidate, "rollback": rollback,
+                  }
+                  if case["cohort"] == "canary":
+                      stages.update(before_rollback=candidate, rollback_warm=rollback)
+                  for stage, revision in stages.items():
+                      step = case["steps"][stage]
+                      if step["status"] != "PASS" or step["revision_uuid"] != revision["uuid"]:
+                          raise SystemExit(f"Missing passing revision evidence for {case['id']} {stage}")
+          print(f"Dry-run promotion accepted candidate {report['candidate_sha256']}")
           PY

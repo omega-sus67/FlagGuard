@@ -10,12 +10,14 @@ from flagsmith import Flagsmith
 from flagsmith.exceptions import FlagsmithClientError
 
 from .flagsmith_lab import LabError
-from .models import Manifest, digest
+from .models import Manifest, RehearsalManifest, digest
 
 CONFIG_PATH = "/api/checkout-config"
 
 
-def load_builds(manifest: Manifest, directory: Path) -> dict[str, dict[str, bytes]]:
+def load_builds(
+    manifest: Manifest | RehearsalManifest, directory: Path
+) -> dict[str, dict[str, bytes]]:
     builds = {}
     for name, build in manifest.builds.items():
         content = (directory / build.archive).read_bytes()
@@ -42,39 +44,26 @@ def load_builds(manifest: Manifest, directory: Path) -> dict[str, dict[str, byte
     return builds
 
 
-def create_app(
-    sdk: Flagsmith, flag: str, manifest: Manifest, builds: dict[str, dict[str, bytes]]
+def resolve_flag(
+    sdk: Flagsmith, flag: str, identity: str, version: str | None
+) -> tuple[dict, str | None]:
+    traits = {"app_version": version} if version is not None else {}
+    try:
+        state = sdk.get_identity_flags(identity, traits, transient=True).get_flag(flag)
+        if not state.enabled:
+            raise HTTPException(502, "The candidate flag is disabled")
+        value = json.loads(state.value)
+        if not isinstance(value, dict):
+            raise HTTPException(502, "Expected a JSON object from Flagsmith")
+    except (FlagsmithClientError, TypeError, ValueError) as error:
+        raise HTTPException(502, "Could not resolve the Flagsmith config") from error
+    return value, state.reason
+
+
+def build_app(
+    manifest: Manifest | RehearsalManifest, builds: dict[str, dict[str, bytes]]
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-
-    @app.get(CONFIG_PATH)
-    def checkout_config(
-        x_lab_identity: str = Header(),
-        x_client_version: str | None = Header(default=None),
-    ):
-        traits = (
-            {"app_version": x_client_version} if x_client_version is not None else {}
-        )
-        try:
-            flags = sdk.get_identity_flags(x_lab_identity, traits, transient=True)
-            if not flags.is_feature_enabled(flag):
-                raise HTTPException(502, "The candidate flag is disabled")
-            value = json.loads(flags.get_feature_value(flag))
-            if not isinstance(value, dict):
-                raise HTTPException(502, "Expected a JSON object from Flagsmith")
-        except (FlagsmithClientError, TypeError, ValueError) as error:
-            raise HTTPException(
-                502, "Could not resolve the Flagsmith config"
-            ) from error
-        return JSONResponse(
-            value,
-            headers={
-                "Cache-Control": "no-store",
-                "X-Lab-Evaluated-App-Version": x_client_version
-                if x_client_version is not None
-                else "missing",
-            },
-        )
 
     @app.get("/builds/{name}/{asset:path}")
     def get_build(name: str, asset: str):
@@ -86,6 +75,30 @@ def create_app(
             content,
             media_type=guess_type(asset)[0] or "application/octet-stream",
             headers={"X-Lab-Build-SHA256": manifest.builds[name].sha256},
+        )
+
+    return app
+
+
+def create_app(
+    sdk: Flagsmith, flag: str, manifest: Manifest, builds: dict[str, dict[str, bytes]]
+) -> FastAPI:
+    app = build_app(manifest, builds)
+
+    @app.get(CONFIG_PATH)
+    def checkout_config(
+        x_lab_identity: str = Header(),
+        x_client_version: str | None = Header(default=None),
+    ):
+        value, _ = resolve_flag(sdk, flag, x_lab_identity, x_client_version)
+        return JSONResponse(
+            value,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Lab-Evaluated-App-Version": x_client_version
+                if x_client_version is not None
+                else "missing",
+            },
         )
 
     return app

@@ -1,0 +1,31 @@
+builds:
+  legacy:
+    version: "1.9.0"
+    archive: builds/rehearsal-v1.9.0.zip
+    sha256: 9daf92f56164aab34c93fd4780615af78ee9712e93155c4988e21789ce815943
+  current:
+    version: "2.0.0"
+    archive: builds/rehearsal-v2.0.0.zip
+    sha256: 11619957df02b5a96ba797271c2e51cdd9d54d7cc26d723161c706df99ce9807
+
+cases:
+  - id: current-canary
+    build: current
+    cohort: canary
+    baseline_fee_cents: 499
+    candidate_fee_cents: 799
+  - id: current-holdback
+    build: current
+    cohort: holdback
+    baseline_fee_cents: 499
+    candidate_fee_cents: 499
+  - id: legacy-same-identity
+    build: legacy
+    cohort: legacy
+    baseline_fee_cents: 499
+    candidate_fee_cents: 499
+  - id: legacy-without-version
+    build: legacy
+    cohort: missing-version
+    baseline_fee_cents: 499
+    candidate_fee_cents: 499

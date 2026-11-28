@@ -4,9 +4,15 @@
 
 **Primary user:** Release engineers and QA teams supporting multiple shipped client versions
 
-Client Compatibility Lab checks whether a candidate Flagsmith configuration will break an app version that customers already have. It starts the supported builds in real browsers, lets each build request its own settings, then verifies that the customer journey still works. A failed check tells the release owner which build broke, what Flagsmith actually served, and what the customer saw.
+Client Compatibility Lab checks what a Flagsmith release does to customers who are already in a workflow when the config changes. It opens archived client builds, publishes a versioned canary, submits the original quotes, and verifies what the order service actually charges. It also exercises rollback with checkouts that span that second change.
 
 [Execution plan](execution-plan.md) · [Technical stack and architecture](tech-stack.md) · [Demo storyboard](demo.md)
+
+## Rollout rehearsal
+
+A delivery fee increases from $4.99 to $7.99 for 25% of identities on client version 2.0.0 or later. A fresh canary sees a $31.99 checkout total. A checkout opened before the candidate still displays the $28.99 quote. Under the unsafe candidate, the order service reads the latest Flagsmith config and charges that open checkout $31.99. The corrected candidate holds the original quote, and new canary orders still pay $31.99.
+
+Flagsmith resolves the segment, returns the targeting reason, and records the baseline, candidate, and rollback revisions. The browser evidence records the displayed price, the quote sent to the order service, and the actual sandbox receipt. During rollback a fresh checkout returns to $28.99, while a canary quote opened before rollback retains its $31.99 price. [Reproduction and architecture](../../README.md)
 
 ## The release problem
 
@@ -22,7 +28,7 @@ A mobile, desktop, or web team can change remote config independently of the cli
 
 The hackathon build uses two separately versioned browser clients. It establishes the result for the registered builds, candidate, and journey in the report. Native and partner use cases describe where the product could extend.
 
-## Reference checkout
+## Original payload compatibility check
 
 The demo changes the shape of a **delivery fee** while preserving its value of 499 cents. Both clients load the payload from the same FastAPI endpoint backed by real self-hosted Flagsmith.
 
