@@ -12,7 +12,8 @@ from .flagsmith_lab import LabError, json_bytes
 class EvaluationObserver:
     def __init__(self, base_url: str, environment_key: str, flag: str):
         self.environment_key = environment_key
-        self.flag = flag
+        self.flag_names = [flag] if isinstance(flag, str) else sorted(flag)
+        self.flag = self.flag_names[0] if len(self.flag_names) == 1 else None
         self.client = httpx.AsyncClient(base_url=base_url.rstrip("/") + "/", timeout=10)
         self.events = []
         self.app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -31,6 +32,13 @@ class EvaluationObserver:
     async def forward(self, request: Request, path: str):
         if request.headers.get("x-environment-key") != self.environment_key:
             return Response("Unknown rehearsal environment", status_code=403)
+        event = {
+            "time": datetime.now(UTC).isoformat(),
+            "method": request.method,
+            "path": request.url.path,
+            "sequence": len(self.events),
+        }
+        self.events.append(event)
         body = await request.body()
         headers = {
             "X-Environment-Key": self.environment_key,
@@ -54,14 +62,10 @@ class EvaluationObserver:
                 headers=headers,
             )
         except httpx.HTTPError:
+            event["http_status"] = 502
             return Response("Flagsmith upstream is unavailable", status_code=502)
 
-        event = {
-            "time": datetime.now(UTC).isoformat(),
-            "method": request.method,
-            "path": request.url.path,
-            "http_status": upstream.status_code,
-        }
+        event["http_status"] = upstream.status_code
         if path.endswith("identities/"):
             try:
                 payload = json.loads(body)
@@ -70,21 +74,23 @@ class EvaluationObserver:
                     trait["trait_key"]: trait.get("trait_value")
                     for trait in payload.get("traits", [])
                 }
-                flags = upstream.json()["flags"]
-                selected = next(
-                    (item for item in flags if item["feature"]["name"] == self.flag),
-                    None,
-                )
-                if selected is not None:
-                    event["flag"] = {
-                        "name": self.flag,
-                        "enabled": selected["enabled"],
-                        "value": selected["feature_state_value"],
-                        "reason": selected.get("reason"),
-                    }
+                rows = upstream.json()["flags"]
+                selected = {}
+                for item in rows:
+                    name = item["feature"]["name"]
+                    if name in self.flag_names:
+                        if name in selected:
+                            raise ValueError("Duplicate selected flag")
+                        selected[name] = {
+                            "enabled": item["enabled"],
+                            "value": item["feature_state_value"],
+                            "reason": item.get("reason"),
+                        }
+                event["flags"] = selected
+                if self.flag in selected:
+                    event["flag"] = {"name": self.flag, **selected[self.flag]}
             except (ValueError, TypeError, KeyError):
                 event["parse_error"] = "Could not parse the SDK identity evaluation"
-        self.events.append(event)
         response_headers = {
             name: value
             for name, value in upstream.headers.items()
@@ -114,11 +120,33 @@ class EvaluationObserver:
                 "No app Flagsmith identity evaluation matched this journey. "
                 "Check the app's SDK URL, identity, traits, and caching."
             )
+        legacy = (
+            isinstance(expected.get("name"), str)
+            and "enabled" in expected
+            and "value" in expected
+        )
+        expected_flags = (
+            {
+                expected["name"]: {
+                    "enabled": expected["enabled"],
+                    "value": expected["value"],
+                }
+            }
+            if legacy
+            else expected
+        )
         for event in matched:
-            flag = event.get("flag", {})
-            if event["http_status"] != 200 or any(
-                json_bytes(flag.get(key)) != json_bytes(expected[key])
-                for key in ("name", "enabled", "value")
-            ):
+            flags = event.get("flags", {})
+            if event.get("http_status") != 200 or event.get("parse_error"):
                 raise LabError("The app received an unexpected Flagsmith evaluation")
+            for name, value in expected_flags.items():
+                actual = flags.get(name)
+                if actual is None or any(
+                    key not in actual
+                    or json_bytes(actual[key]) != json_bytes(value[key])
+                    for key in ("enabled", "value")
+                ):
+                    raise LabError(
+                        f"The app received an unexpected Flagsmith evaluation for {name}"
+                    )
         return matched

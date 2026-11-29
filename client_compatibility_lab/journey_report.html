@@ -15,7 +15,8 @@ pre { overflow: auto } img { max-width: 100%; width: 600px } code { overflow-wra
 <p><a href="report.json">JSON</a> · <a href="app.log">Application log</a>{% if report.flagsmith_dashboard %} · <a href="{{ report.flagsmith_dashboard }}">Flagsmith</a>{% endif %}</p>
 {% if report.error %}<p>{{ report.error }}</p>{% endif %}
 {% if report.recovery %}<p>Recovery <strong class="{{ report.recovery.status }}">{{ report.recovery.status }}</strong>{% if report.recovery.error %} · {{ report.recovery.error }}{% endif %}</p>{% endif %}
-{% if report.source %}<p>Source {{ report.source.name }} · Candidate {{ report.candidate.name }} · Flag <code>{{ report.flag }}</code></p>{% endif %}
+{% if report.source %}<p>Source {{ report.source.name }} · Candidate {{ report.candidate.name }}</p>{% endif %}
+{% if report.selected_flags %}<p>Selected flags <code>{{ report.selected_flags | join(', ') }}</code> · Observed flags <code>{{ report.tracked_flags | join(', ') }}</code></p>{% elif report.flag %}<p>Flag <code>{{ report.flag }}</code></p>{% endif %}
 {% if report.mode == 'existing' and report.cases and report.cases.journey.steps.rollback_warm %}
 {% set steps = report.cases.journey.steps %}
 <section><h2>What happened after rollback?</h2>
@@ -27,24 +28,38 @@ pre { overflow: auto } img { max-width: 100%; width: 600px } code { overflow-wra
 {% if state is defined %}
 <tr><th>{{ label }}</th>{% for moment in ['before', 'after'] %}<td><code>{{ state[moment] | tojson if moment in state else 'Unavailable' }}</code></td>{% endfor %}</tr>
 {% endif %}{% endfor %}</tbody></table>{% endif %}
-{% if report.revisions.rollback and report.revisions.rollback.verified %}<p>Flagsmith restored and verified revision <code>{{ report.revisions.rollback.uuid }}</code>.</p>{% endif %}
+{% if report.revisions.rollback and report.revisions.rollback.verified %}<p>Flagsmith restored and verified the baseline configuration.</p>{% endif %}
 </section>{% endif %}
 {% if report.change %}
-<section><h2>Flag change</h2><details><summary>Inspect baseline and candidate snapshots</summary>
+<section><h2>Flag change</h2>
+{% if report.selected_flags and report.change.baseline.flags %}
+<table><thead><tr><th>Flag</th><th>Changes</th><th>Baseline prerequisites</th><th>Candidate prerequisites</th><th>Selected</th></tr></thead><tbody>
+{% for name in report.tracked_flags %}
+<tr><td><code>{{ name }}</code></td><td>{% if report.change.differences is defined %}{{ report.change.differences[name] | join(', ') or 'None' }}{% else %}—{% endif %}</td><td>{{ report.change.baseline.flags[name].prerequisites | join(', ') or 'None' }}</td><td>{{ report.change.candidate.flags[name].prerequisites | join(', ') or 'None' }}</td><td>{{ 'Yes' if name in report.selected_flags else 'Context' }}</td></tr>
+{% endfor %}</tbody></table>
+{% endif %}
+<details><summary>Inspect baseline and candidate snapshots</summary>
 <h3>Baseline</h3><pre>{{ report.change.baseline | tojson(indent=2) }}</pre>
 <h3>Candidate</h3><pre>{{ report.change.candidate | tojson(indent=2) }}</pre>
 </details></section>
 {% endif %}
 {% if report.revisions %}
 <section><h2>Flagsmith revisions</h2>
-{% for name, revision in report.revisions.items() %}<p>{{ name }} · <code>{{ revision.uuid }}</code> · {{ revision.live_from }}</p>{% endfor %}
+{% for name, revision in report.revisions.items() %}
+<h3>{{ name | capitalize }}</h3>
+{% if revision.flags %}{% for flag, head in revision.flags.items() %}<p><code>{{ flag }}</code> · <code>{{ head.uuid }}</code> · {{ head.live_from }}</p>{% endfor %}{% else %}<p><code>{{ revision.uuid }}</code> · {{ revision.live_from }}</p>{% endif %}
+{% endfor %}
 </section>
 {% endif %}
+{% if report.operations %}<section><h2>Release operations</h2><p><a href="operations.json">Operation journal</a></p>
+<table><thead><tr><th>Phase</th><th>Flag</th><th>Change</th><th>Result</th><th>Revision</th></tr></thead><tbody>
+{% for operation in report.operations %}<tr><td>{{ operation.phase }}</td><td><code>{{ operation.flag }}</code></td><td>{{ operation.action }}{% if operation.prerequisite %} · {{ operation.prerequisite }}{% endif %}</td><td>{{ operation.status }}</td><td><code>{{ operation.after_uuid or '—' }}</code></td></tr>{% endfor %}
+</tbody></table></section>{% endif %}
 {% if report.cases %}
 <section><h2>Journey results</h2>
 <table><thead><tr><th>Cohort</th><th>Phase</th><th>Result</th><th>Revision</th></tr></thead><tbody>
 {% for cohort, case in report.cases.items() %}{% for name, step in case.steps.items() %}
-<tr><td>{{ cohort }}</td><td>{{ name }}</td><td class="{{ step.status }}">{{ step.status }}</td><td><code>{{ step.revision_uuid }}</code></td></tr>
+<tr><td>{{ cohort }}</td><td>{{ name }}</td><td class="{{ step.status }}">{{ step.status }}</td><td>{% if step.revision_uuids %}{% for flag, uuid in step.revision_uuids.items() %}<code>{{ flag }}: {{ uuid }}</code><br>{% endfor %}{% else %}<code>{{ step.revision_uuid }}</code>{% endif %}</td></tr>
 {% endfor %}{% endfor %}</tbody></table></section>
 {% for cohort, case in report.cases.items() %}
 <section><h2>{{ cohort | capitalize }}</h2><p>Identity <code>{{ case.identity }}</code> · Version {{ case.app_version }}</p>

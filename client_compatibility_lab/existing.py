@@ -15,17 +15,13 @@ from flagsmith import Flagsmith
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from playwright.async_api import async_playwright
 
-from .existing_flagsmith import (
-    authenticate,
-    prepare_existing,
-    publish_snapshot,
-    verify_snapshot,
-)
+from .existing_flagsmith import authenticate
 from .external import make_session, same_document, wait_for_app
 from .flagsmith_lab import FlagsmithLab, LabError, json_bytes
 from .models import digest, read_input
 from .observer import EvaluationObserver
 from .rehearsal import EnvironmentDocument
+from .release import flag_changes, prepare_release, project_document
 from .runner import serve
 from .scenario import Scenario, prepare, verify
 
@@ -85,6 +81,48 @@ def select_identity(lab, env, candidate, flag, scenario):
     )
 
 
+def evaluated_release(sdk, names, identity, traits):
+    flags = sdk.get_identity_flags(identity, traits, transient=True)
+    result = {}
+    for name in names:
+        value = flags.get_flag(name)
+        if value is None:
+            raise LabError(f"Flagsmith evaluation did not include {name!r}")
+        result[name] = {"enabled": value.enabled, "value": value.value}
+    return result
+
+
+def select_release_identity(lab, release, scenario):
+    source = lab.request("GET", release.env.environment_path + "document/")
+    desired = lab.request("GET", release.candidate.environment_path + "document/")
+    selected_ids = {release.index[name] for name in release.selected}
+    projected = project_document(source, desired, selected_ids)
+    baseline_sdk = Flagsmith(
+        offline_mode=True, offline_handler=EnvironmentDocument(source)
+    )
+    candidate_sdk = Flagsmith(
+        offline_mode=True, offline_handler=EnvironmentDocument(projected)
+    )
+    identities = (
+        [scenario.identity]
+        if scenario.identity is not None
+        else (f"flagguard-witness-{i:04d}" for i in range(1, 1025))
+    )
+    for identity in identities:
+        baseline = evaluated_release(
+            baseline_sdk, release.tracked, identity, scenario.traits
+        )
+        candidate = evaluated_release(
+            candidate_sdk, release.tracked, identity, scenario.traits
+        )
+        if json_bytes(baseline) != json_bytes(candidate):
+            return identity, baseline, candidate
+    raise LabError(
+        "Could not find an identity affected by the selected release. "
+        "Choose traits and an identity matching the intended targeting rules."
+    )
+
+
 def segment_snapshot(lab, project_id, *states):
     segment_ids = {
         entry["segment"]["id"]
@@ -119,10 +157,15 @@ async def take_step(
 ):
     result = {
         "status": "ERROR",
-        "revision_uuid": revision["uuid"],
+        "revision_uuids": {
+            name: value["uuid"] for name, value in revision["flags"].items()
+        },
+        "release_stage": revision["stage"],
         "trace": trace,
         "expected_evaluation": expected,
     }
+    if len(revision["flags"]) == 1:
+        result["revision_uuid"] = next(iter(revision["flags"].values()))["uuid"]
     report["cases"]["journey"]["steps"][phase] = result
     start = len(observer.events)
     value = None
@@ -141,7 +184,8 @@ async def take_step(
     except Exception as error:  # noqa: BLE001 - external app and browser may fail
         result["error"] = f"{type(error).__name__}: {error}"
     finally:
-        result["observations"] = observer.events[start:]
+        result.setdefault("windows", {"action": [start, len(observer.events)]})
+        result["observations"] = deepcopy(observer.events[start:])
         filename = f"{phase}.png"
         try:
             await page.screenshot(path=output / filename, timeout=5000)
@@ -156,10 +200,8 @@ async def rehearsal(
     browser,
     args,
     lab,
-    env,
+    release,
     sdk_key,
-    baseline_state,
-    candidate_state,
     identity,
     scenario,
     observer,
@@ -171,9 +213,11 @@ async def rehearsal(
             api_url=lab.base_url + "/api/v1/",
             request_timeout_seconds=5,
         )
+        baseline_state = release.baseline
+        candidate_state = release.desired
         baseline_revision = report["revisions"]["baseline"]
         baseline_flag = await asyncio.to_thread(
-            evaluated, sdk, args.flag, identity, scenario.traits
+            evaluated_release, sdk, release.tracked, identity, scenario.traits
         )
         if json_bytes(baseline_flag) != json_bytes(report["expected"]["baseline"]):
             raise LabError("The cloned baseline evaluates differently from the source")
@@ -226,16 +270,19 @@ async def rehearsal(
             # not turn a missing evaluation into a passing rehearsal.
             start = len(observer.events)
             values = await open_journey(page, result, journey)
+            result.setdefault("windows", {})["open"] = [start, len(observer.events)]
             observer.require_evaluation(start, identity, scenario.traits, expected_flag)
             start = len(observer.events)
             try:
                 await complete_journey(page, values, result, journey)
             except AssertionError:
                 # Attribute a failed completion only when that action also evaluated the flag.
+                result["windows"]["complete"] = [start, len(observer.events)]
                 observer.require_evaluation(
                     start, identity, scenario.traits, expected_flag
                 )
                 raise
+            result["windows"]["complete"] = [start, len(observer.events)]
             observer.require_evaluation(start, identity, scenario.traits, expected_flag)
             return values
 
@@ -277,9 +324,7 @@ async def rehearsal(
             "journey-warm.zip",
             lambda result: open_journey(warm, result),
         )
-        await asyncio.to_thread(
-            verify_snapshot, lab, env, baseline_state, baseline_revision
-        )
+        await asyncio.to_thread(release.verify)
         if report["cases"]["journey"]["steps"]["baseline"]["status"] != "PASS":
             report["recovery"]["trigger"] = "Baseline checks blocked publication"
             return
@@ -290,22 +335,21 @@ async def rehearsal(
         )
         candidate_tab = None
         candidate_values = None
-        published = False
         try:
-            check_segments(
-                lab,
-                env.project_id,
-                report["_segments"],
-                baseline_state,
-                candidate_state,
-            )
-            revision = await asyncio.to_thread(
-                publish_snapshot, lab, env, baseline_revision, candidate_state
-            )
+            await asyncio.to_thread(release.verify_inputs)
+            publish_start = len(observer.events)
+            try:
+                await asyncio.to_thread(release.apply, candidate_state, "publish")
+            finally:
+                report.setdefault("transition_windows", {})["publish"] = {
+                    "start": publish_start,
+                    "end": len(observer.events),
+                }
+            revision = await asyncio.to_thread(release.checkpoint, candidate_state)
+            revision["stage"] = "candidate"
             report["revisions"]["candidate"] = revision
-            published = True
             expected_flag = await asyncio.to_thread(
-                evaluated, sdk, args.flag, identity, scenario.traits
+                evaluated_release, sdk, release.tracked, identity, scenario.traits
             )
             if json_bytes(expected_flag) != json_bytes(report["expected"]["candidate"]):
                 raise LabError(
@@ -365,37 +409,47 @@ async def rehearsal(
                 "(token) => { globalThis.__flagguard_document = token; }",
                 candidate_token,
             )
-            await asyncio.to_thread(
-                verify_snapshot, lab, env, candidate_state, revision
-            )
-            check_segments(
-                lab,
-                env.project_id,
-                report["_segments"],
-                baseline_state,
-                candidate_state,
-            )
+            await asyncio.to_thread(release.verify)
         finally:
-            if published:
-                report["recovery"]["status"] = "ERROR"
-                try:
-                    await asyncio.to_thread(
-                        verify_snapshot, lab, env, candidate_state, revision
+            try:
+                if release.uncertain:
+                    report["recovery"]["status"] = "ERROR"
+                    report["recovery"]["error"] = (
+                        "A write outcome is ambiguous; the clone was left for inspection"
                     )
-                    rollback = await asyncio.to_thread(
-                        publish_snapshot, lab, env, revision, baseline_state
-                    )
-                    report["revisions"]["rollback"] = rollback
-                    report["recovery"]["status"] = "RESTORED"
-                except Exception as error:
-                    report["recovery"]["error"] = f"{type(error).__name__}: {error}"
-                    raise
-            else:
-                report["recovery"]["status"] = "UNKNOWN"
+                elif release.changed:
+                    report["recovery"]["status"] = "ERROR"
+                    try:
+                        restore_start = len(observer.events)
+                        try:
+                            await asyncio.to_thread(
+                                release.apply, baseline_state, "restore"
+                            )
+                        finally:
+                            report.setdefault("transition_windows", {})["restore"] = {
+                                "start": restore_start,
+                                "end": len(observer.events),
+                            }
+                        rollback = await asyncio.to_thread(
+                            release.checkpoint, baseline_state
+                        )
+                        rollback["stage"] = "rollback"
+                        report["revisions"]["rollback"] = rollback
+                        report["recovery"]["status"] = "RESTORED"
+                        report["recovery"]["management_verified"] = True
+                    except Exception as error:
+                        report["recovery"]["error"] = f"{type(error).__name__}: {error}"
+                        raise
+            finally:
+                report["operations"] = deepcopy(release.journal)
+                report["transition_observations"] = {
+                    phase: deepcopy(observer.events[window["start"] : window["end"]])
+                    for phase, window in report.get("transition_windows", {}).items()
+                }
 
         rollback = report["revisions"]["rollback"]
         expected_flag = await asyncio.to_thread(
-            evaluated, sdk, args.flag, identity, scenario.traits
+            evaluated_release, sdk, release.tracked, identity, scenario.traits
         )
         if json_bytes(expected_flag) != json_bytes(baseline_flag):
             raise LabError("The restored flag does not evaluate to the baseline")
@@ -440,13 +494,13 @@ async def rehearsal(
         else:
             report["cases"]["journey"]["steps"]["rollback_warm"] = {
                 "status": "ERROR",
-                "revision_uuid": rollback["uuid"],
+                "revision_uuids": {
+                    name: value["uuid"] for name, value in rollback["flags"].items()
+                },
+                "release_stage": "rollback",
                 "error": "Candidate journey did not open successfully",
             }
-        await asyncio.to_thread(verify_snapshot, lab, env, baseline_state, rollback)
-        check_segments(
-            lab, env.project_id, report["_segments"], baseline_state, candidate_state
-        )
+        await asyncio.to_thread(release.verify)
         report["recovery"]["status"] = (
             "VERIFIED"
             if all(
@@ -458,24 +512,32 @@ async def rehearsal(
 
 
 async def execute(lab, args, scenario, report):
-    _, candidate, env, baseline_state, candidate_state = await asyncio.to_thread(
-        prepare_existing, lab, args.source_env, args.candidate_env, args.flag, report
+    release = await asyncio.to_thread(
+        prepare_release,
+        lab,
+        args.source_env,
+        args.candidate_env,
+        args.flag,
+        args.out,
+        report,
     )
-    baseline_bytes = json_bytes(baseline_state)
-    candidate_bytes = json_bytes(candidate_state)
+    env = release.env
+    baseline_bytes = json_bytes(release.baseline)
+    candidate_bytes = json_bytes(release.desired)
     (args.out / "baseline.json").write_bytes(baseline_bytes)
     (args.out / "candidate.json").write_bytes(candidate_bytes)
     report.update(
         baseline_sha256=digest(baseline_bytes),
         candidate_sha256=digest(candidate_bytes),
-        change={"baseline": baseline_state, "candidate": candidate_state},
+        change={
+            "baseline": release.baseline,
+            "candidate": release.desired,
+            "differences": flag_changes(release.baseline, release.desired),
+        },
     )
-    # The project segments are shared by the original and cloned environments.
-    report["_segments"] = segment_snapshot(
-        lab, env.project_id, baseline_state, candidate_state
-    )
+    report["revisions"]["baseline"]["stage"] = "baseline"
     identity, baseline, desired = await asyncio.to_thread(
-        select_identity, lab, env, candidate, args.flag, scenario
+        select_release_identity, lab, release, scenario
     )
     report["expected"] = {"baseline": baseline, "candidate": desired}
     report["cases"] = {
@@ -492,7 +554,7 @@ async def execute(lab, args, scenario, report):
         sdk_key = lab.request(
             "POST", env.environment_path + "api-keys/", {"name": "FlagGuard rehearsal"}
         )["key"]
-    observer = EvaluationObserver(lab.base_url, sdk_key, args.flag)
+    observer = EvaluationObserver(lab.base_url, sdk_key, release.tracked)
     try:
         async with serve(observer.app) as proxy_url:
             command = shlex.split(args.app_command)
@@ -528,10 +590,8 @@ async def execute(lab, args, scenario, report):
                                 browser,
                                 args,
                                 lab,
-                                env,
+                                release,
                                 sdk_key,
-                                baseline_state,
-                                candidate_state,
                                 identity,
                                 scenario,
                                 observer,
@@ -562,6 +622,8 @@ async def execute(lab, args, scenario, report):
 
 
 def run_existing(args):
+    if isinstance(args.flag, str):
+        args.flag = [args.flag]
     args.out.mkdir(parents=True, exist_ok=False)
     report = {"status": "ERROR", "mode": "existing", "cases": {}}
     try:

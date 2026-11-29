@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Checkout rehearsal</title></head>
+<body>
+  <h1>Checkout</h1>
+  <main id="checkout">
+    <p>Quoted total <strong id="quote-total"></strong></p>
+    <p id="checkout-path"></p>
+    <button id="place-order" disabled>Place order</button>
+    <p id="order-status" role="status"></p>
+  </main>
+  <script>
+    const format = cents => '$' + (cents / 100).toFixed(2);
+    let quote;
+    async function getQuote() {
+      const response = await fetch('/api/quotes', {method: 'POST'});
+      if (!response.ok) throw new Error('Could not retrieve quote');
+      quote = await response.json();
+      document.querySelector('#quote-total').textContent = format(quote.total_cents);
+      document.querySelector('#checkout-path').textContent = quote.checkout_v2 ? 'Checkout V2' : 'Checkout V1';
+      document.querySelector('#place-order').disabled = false;
+      document.querySelector('#checkout').dataset.ready = 'true';
+    }
+    document.querySelector('#place-order').addEventListener('click', async () => {
+      const response = await fetch('/api/orders', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({quote_id: quote.quote_id})
+      });
+      if (!response.ok) throw new Error('Could not place order');
+      const receipt = await response.json();
+      document.querySelector('#order-status').textContent = 'Order placed · Charged ' + format(receipt.charged_cents);
+    });
+    getQuote().catch(error => { document.querySelector('#order-status').textContent = error.message; });
+  </script>
+</body>
+</html>

@@ -39,6 +39,31 @@ class ExistingProjectTests(unittest.TestCase):
 
         self.assertEqual([1, 2], list(list_items(Lab(), "/first")))
 
+    def test_find_or_create_checks_all_pages_before_creating(self):
+        from client_compatibility_lab.flagsmith_lab import FlagsmithLab
+
+        class Lab:
+            def request(self, method, path, payload=None):
+                if method != "GET":
+                    raise AssertionError("The existing item must not be created again")
+                if path == "/features/":
+                    return {
+                        "results": [{"name": "other", "type": "STANDARD"}],
+                        "next": "https://flagsmith.example/features/?page=2",
+                    }
+                self_path = "/features/?page=2"
+                if path != self_path:
+                    raise AssertionError(f"Unexpected page {path}")
+                return {
+                    "results": [{"name": "target", "type": "STANDARD"}],
+                    "next": None,
+                }
+
+        result = FlagsmithLab.find_or_create(
+            Lab(), "/features/", "target", type="STANDARD"
+        )
+        self.assertEqual("target", result["name"])
+
     def test_api_key_does_not_bootstrap_local_admin(self):
         lab = SimpleNamespace(
             client=SimpleNamespace(headers={}), connect=lambda: self.fail()

@@ -5,6 +5,7 @@ from fcntl import LOCK_EX, flock
 from pathlib import Path
 from secrets import token_urlsafe
 from time import monotonic, sleep
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -17,6 +18,14 @@ LAB_ORGANISATION = "Client Compatibility Lab"
 
 class LabError(Exception):
     """A lab setup or execution failure."""
+
+
+class LabHTTPError(LabError):
+    """A management API request was rejected."""
+
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -71,8 +80,9 @@ class FlagsmithLab:
                 "content-type", ""
             ).startswith("application/json"):
                 detail = f" ({response.text[:300]})"
-            raise LabError(
-                f"Flagsmith {method} {path} returned HTTP {response.status_code}{detail}"
+            raise LabHTTPError(
+                f"Flagsmith {method} returned HTTP {response.status_code}{detail}",
+                response.status_code,
             )
         return response.json() if response.content else None
 
@@ -110,15 +120,22 @@ class FlagsmithLab:
         self.client.headers["Authorization"] = f"Token {token}"
 
     def find_or_create(self, path: str, name: str, **fields):
-        items = self.request("GET", path)
-        if isinstance(items, dict):
-            items = items["results"]
-        for item in items:
-            if item["name"] == name and all(
-                item.get(key) == value for key, value in fields.items()
-            ):
-                return item
-        return self.request("POST", path, {"name": name, **fields})
+        collection_path = path
+        while path:
+            result = self.request("GET", path)
+            items = result["results"] if isinstance(result, dict) else result
+            for item in items:
+                if item["name"] == name and all(
+                    item.get(key) == value for key, value in fields.items()
+                ):
+                    return item
+            next_url = result.get("next") if isinstance(result, dict) else None
+            if next_url:
+                parts = urlsplit(next_url)
+                path = parts.path + (f"?{parts.query}" if parts.query else "")
+            else:
+                path = None
+        return self.request("POST", collection_path, {"name": name, **fields})
 
     def prepare(self, label: str, flag: str) -> FlagEnvironment:
         organisation = self.find_or_create("/api/v1/organisations/", LAB_ORGANISATION)

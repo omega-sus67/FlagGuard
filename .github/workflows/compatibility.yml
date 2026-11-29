@@ -91,6 +91,26 @@ jobs:
                 --candidate "demo/candidates/${CANDIDATE}.yml" --out artifacts/run
               ;;
           esac
+      - name: Rehearse a multi-flag release
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          uv run --frozen python -m demo.multi_flag.run \
+            --candidate corrected --app-version 2.0.0 --out artifacts/multi-flag/corrected
+          EXIT=0
+          uv run --frozen python -m demo.multi_flag.run \
+            --candidate unsafe --app-version 2.0.0 --out artifacts/multi-flag/unsafe || EXIT=$?
+          if [ "$EXIT" -ne 1 ]; then
+            echo "Expected unsafe candidate to fail its journey, got $EXIT"
+            exit 1
+          fi
+          jq -e '.status == "FAIL" and .cases.journey.steps.baseline_control.status == "PASS" and .cases.journey.steps.candidate_fresh.status == "PASS" and .cases.journey.steps.candidate_warm.status == "FAIL" and .recovery.management_verified == true and .recovery.status == "VERIFIED"' artifacts/multi-flag/unsafe/report.json
+      - name: Upload multi-flag evidence
+        if: always() && github.event_name != 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: multi-flag-evidence
+          path: artifacts/multi-flag/
+          if-no-files-found: ignore
       - name: Upload HealthCheck comparison
         if: always() && github.event_name != 'workflow_dispatch'
         uses: actions/upload-artifact@v7
@@ -112,10 +132,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+      - run: uv sync --frozen
       - uses: actions/download-artifact@v8
         with:
           name: compatibility-evidence
           path: evidence
+      - uses: actions/download-artifact@v8
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          name: multi-flag-evidence
+          path: multi-flag-evidence
+      - name: Verify multi-flag release
+        if: github.event_name != 'workflow_dispatch'
+        run: uv run --frozen python client_compatibility_lab/verify_evidence.py multi-flag-evidence/corrected
       - name: Verify tested candidate
         run: |
           python3 - <<'PY'
@@ -132,6 +167,11 @@ jobs:
               digest = hashlib.sha256((evidence / filename).read_bytes()).hexdigest()
               if digest != report[key]:
                   raise SystemExit(f"Evidence digest mismatch for {filename}")
+
+          if report.get("mode") == "existing" and report.get("schema_version") == 2:
+              import subprocess
+              subprocess.run(["uv", "run", "--frozen", "python", "client_compatibility_lab/verify_evidence.py", str(evidence)], check=True)
+              raise SystemExit(0)
 
           if report.get("mode") == "existing":
               verify_input("scenario.yml", "scenario_sha256")

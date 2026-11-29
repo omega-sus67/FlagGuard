@@ -1,0 +1,13 @@
+open: /checkout
+traits:
+  app_version: "2.0.0"
+headers:
+  X-Lab-Identity: "{{ identity }}"
+before_change:
+  wait: '#checkout[data-ready="true"]'
+  remember:
+    quoted_total: "#quote-total"
+after_change:
+  click: "#place-order"
+  expect_contains:
+    "#order-status": "Order placed · Charged {{ quoted_total }}"

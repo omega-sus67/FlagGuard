@@ -116,5 +116,96 @@ class ObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.calls)
 
 
+class MultiFlagObserverTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.flags = []
+        self.observer = EvaluationObserver(
+            "http://flagsmith.test/", "test-key", ["checkout", "payment"]
+        )
+
+        def upstream(_request):
+            return httpx.Response(200, json={"flags": self.flags})
+
+        await self.observer.client.aclose()
+        self.observer.client = httpx.AsyncClient(
+            base_url="http://flagsmith.test/", transport=httpx.MockTransport(upstream)
+        )
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.observer.app),
+            base_url="http://observer.test",
+        )
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        await self.observer.close()
+
+    async def send(self):
+        await self.client.post(
+            "/api/v1/identities/",
+            headers={"X-Environment-Key": "test-key"},
+            json={"identifier": "person", "traits": []},
+        )
+
+    async def test_multiple_responses_cannot_be_combined_as_one_observation(self):
+        checkout = {
+            "feature": {"name": "checkout"},
+            "enabled": True,
+            "feature_state_value": None,
+        }
+        payment = {
+            "feature": {"name": "payment"},
+            "enabled": False,
+            "feature_state_value": "hold",
+        }
+        expected = {
+            "checkout": {"enabled": True, "value": None},
+            "payment": {"enabled": False, "value": "hold"},
+        }
+        self.flags = [checkout]
+        await self.send()
+        self.flags = [payment]
+        await self.send()
+        with self.assertRaises(LabError):
+            self.observer.require_evaluation(0, "person", {}, expected)
+        self.flags = [checkout, payment]
+        await self.send()
+        self.assertEqual(
+            1, len(self.observer.require_evaluation(2, "person", {}, expected))
+        )
+
+    async def test_flag_named_name_is_a_valid_multiple_flag_expectation(self):
+        self.observer.flag_names = ["name"]
+        self.observer.flag = "name"
+        self.flags = [
+            {
+                "feature": {"name": "name"},
+                "enabled": True,
+                "feature_state_value": "hello",
+            }
+        ]
+        await self.send()
+        self.assertEqual(
+            1,
+            len(
+                self.observer.require_evaluation(
+                    0, "person", {}, {"name": {"enabled": True, "value": "hello"}}
+                )
+            ),
+        )
+
+    async def test_duplicate_flags_fail_closed(self):
+        row = {
+            "feature": {"name": "checkout"},
+            "enabled": True,
+            "feature_state_value": None,
+        }
+        self.flags = [row, row]
+        await self.send()
+        with self.assertRaises(LabError):
+            self.observer.require_evaluation(
+                0, "person", {}, {"checkout": {"enabled": True, "value": None}}
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -154,7 +154,12 @@ def main() -> int:
     existing.add_argument(
         "--candidate-env", required=True, help="Candidate environment SDK key"
     )
-    existing.add_argument("--flag", required=True, help="Existing flag name")
+    existing.add_argument(
+        "--flag",
+        action="append",
+        required=True,
+        help="Existing flag name, repeat for a release",
+    )
     existing.add_argument("--scenario", type=Path, required=True, help="YAML journey")
     existing.add_argument(
         "--read-state-command",
