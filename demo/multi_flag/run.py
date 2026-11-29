@@ -7,6 +7,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+import semver
 import yaml
 
 from client_compatibility_lab.flagsmith_lab import FlagsmithLab
@@ -38,6 +39,10 @@ def main():
     parser.add_argument("--state-dir", type=Path, default=Path(".client-lab"))
     parser.add_argument("--port", type=int, default=8190)
     args = parser.parse_args()
+    try:
+        version = semver.Version.parse(args.app_version)
+    except ValueError:
+        parser.error("--app-version must be a semantic version such as 2.0.0")
 
     with FlagsmithLab(args.flagsmith_url, args.state_dir) as lab:
         lab.connect()
@@ -101,6 +106,25 @@ def main():
 
     scenario = yaml.safe_load(Path("demo/multi_flag/journey.yml").read_text())
     scenario["traits"]["app_version"] = args.app_version
+    baseline_path = (
+        "Checkout V1" if args.candidate == "prerequisite-only" else "Checkout V2"
+    )
+    candidate_path = (
+        "Checkout V2"
+        if args.candidate != "dependency-only"
+        and version >= semver.Version.parse("2.0.0")
+        else "Checkout V1"
+    )
+    scenario["after_change"]["expect_by_phase"] = {
+        phase: {"#checkout-path": path}
+        for phase, path in (
+            ("baseline_control", baseline_path),
+            ("candidate_fresh", candidate_path),
+            ("candidate_warm", baseline_path),
+            ("rollback", baseline_path),
+            ("rollback_warm", candidate_path),
+        )
+    }
     # Use a temporary scenario without changing the checked-in example.
     with tempfile.TemporaryDirectory(prefix="flagguard-multiflag-") as temporary:
         scenario_path = Path(temporary) / "journey.yml"

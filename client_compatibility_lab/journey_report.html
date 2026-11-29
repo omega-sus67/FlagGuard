@@ -9,6 +9,10 @@ a { color: #145d49 } section, details { background: white; border: 1px solid #d5
 .PASS, .VERIFIED { color: #126342 } .FAIL, .ERROR, .VERIFICATION_FAILED { color: #a32725 }
 table { width: 100%; border-collapse: collapse } td, th { text-align: left; padding: .5rem; border-bottom: 1px solid #d5e0da }
 pre { overflow: auto } img { max-width: 100%; width: 600px } code { overflow-wrap: anywhere }
+.screenshots { display: flex; flex-wrap: wrap; gap: 1rem }
+.screenshots figure { margin: 0; flex: 1 1 360px }
+.screenshots img { width: 100%; border: 1px solid #d5e0da }
+.value-diff { margin: .4rem 0; padding-left: 1.2rem }
 </style>
 <h1>FlagGuard journey report</h1>
 <p><strong class="{{ report.status }}">{{ report.status }}</strong> · {{ report.environment | default("Setup incomplete") }}</p>
@@ -30,12 +34,41 @@ pre { overflow: auto } img { max-width: 100%; width: 600px } code { overflow-wra
 {% endif %}{% endfor %}</tbody></table>{% endif %}
 {% if report.revisions.rollback and report.revisions.rollback.verified %}<p>Flagsmith restored and verified the baseline configuration.</p>{% endif %}
 </section>{% endif %}
+{% if report.cases and report.cases.journey %}
+{% set steps = report.cases.journey.steps %}
+{% set comparison = namespace(step=none, phase=none) %}
+{% for name in ['rollback_warm', 'candidate_warm', 'candidate_fresh', 'rollback'] %}
+{% if not comparison.step and steps[name] is defined and steps[name].status != 'PASS' and steps[name].screenshot %}
+{% set comparison.step = steps[name] %}{% set comparison.phase = name %}
+{% endif %}
+{% endfor %}
+{% if not comparison.step and steps.candidate_fresh is defined and steps.candidate_fresh.screenshot %}
+{% set comparison.step = steps.candidate_fresh %}{% set comparison.phase = 'candidate_fresh' %}
+{% endif %}
+{% if steps.baseline is defined and steps.baseline.screenshot and comparison.step %}
+<section><h2>Browser evidence</h2><div class="screenshots">
+<figure><a href="{{ steps.baseline.screenshot }}"><img src="{{ steps.baseline.screenshot }}" alt="Baseline browser screenshot"></a><figcaption>Baseline · {{ steps.baseline.status }}</figcaption></figure>
+<figure><a href="{{ comparison.step.screenshot }}"><img src="{{ comparison.step.screenshot }}" alt="{{ comparison.phase }} browser screenshot"></a><figcaption>{{ comparison.phase }} · {{ comparison.step.status }}</figcaption></figure>
+</div></section>
+{% endif %}
+{% endif %}
 {% if report.change %}
 <section><h2>Flag change</h2>
 {% if report.selected_flags and report.change.baseline.flags %}
-<table><thead><tr><th>Flag</th><th>Changes</th><th>Baseline prerequisites</th><th>Candidate prerequisites</th><th>Selected</th></tr></thead><tbody>
+<table><thead><tr><th>Flag</th><th>Changes and default values</th><th>Baseline prerequisites</th><th>Candidate prerequisites</th><th>Selected</th></tr></thead><tbody>
 {% for name in report.tracked_flags %}
-<tr><td><code>{{ name }}</code></td><td>{% if report.change.differences is defined %}{{ report.change.differences[name] | join(', ') or 'None' }}{% else %}—{% endif %}</td><td>{{ report.change.baseline.flags[name].prerequisites | join(', ') or 'None' }}</td><td>{{ report.change.candidate.flags[name].prerequisites | join(', ') or 'None' }}</td><td>{{ 'Yes' if name in report.selected_flags else 'Context' }}</td></tr>
+<tr><td><code>{{ name }}</code></td><td>{% if report.change.differences is defined %}{{ report.change.differences[name] | join(', ') or 'None' }}{% else %}—{% endif %}
+{% if value_changes is defined and name in value_changes %}
+{% if value_changes[name].default_changed %}
+<div><strong>Default before</strong> <code>{{ value_changes[name].before | tojson }}</code></div>
+<div><strong>Default after</strong> <code>{{ value_changes[name].after | tojson }}</code></div>
+{% endif %}
+{% for override in value_changes[name].overrides %}
+<div><strong>Segment {{ override.segment_id }} before</strong> <code>{{ override.before | tojson }}</code></div>
+<div><strong>Segment {{ override.segment_id }} after</strong> <code>{{ override.after | tojson }}</code></div>
+{% endfor %}
+{% if value_changes[name]['items'] %}<ul class="value-diff">{% for item in value_changes[name]['items'] %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+{% endif %}</td><td>{{ report.change.baseline.flags[name].prerequisites | join(', ') or 'None' }}</td><td>{{ report.change.candidate.flags[name].prerequisites | join(', ') or 'None' }}</td><td>{{ 'Yes' if name in report.selected_flags else 'Context' }}</td></tr>
 {% endfor %}</tbody></table>
 {% endif %}
 <details><summary>Inspect baseline and candidate snapshots</summary>

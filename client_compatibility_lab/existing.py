@@ -239,7 +239,7 @@ async def rehearsal(
             result["remembered"] = values
             return values
 
-        async def complete_journey(page, values, result, journey=scenario):
+        async def complete_journey(page, values, result, journey=scenario, *, phase):
             async def record_state(moment):
                 state = result.setdefault("persisted_state", {})
                 state[moment] = await asyncio.to_thread(
@@ -247,7 +247,11 @@ async def rehearsal(
                 )
 
             checks = await verify(
-                page, values, journey, record_state if args.read_state_command else None
+                page,
+                values,
+                journey,
+                record_state if args.read_state_command else None,
+                phase=phase,
             )
             result["checks"] = checks
             if "expected_state" in journey.after_change.model_fields_set:
@@ -265,7 +269,7 @@ async def rehearsal(
                 )
             return values
 
-        async def fresh_journey(page, result, journey=scenario):
+        async def fresh_journey(page, result, journey=scenario, *, phase):
             # Observe both the initial fetch and completion. A cached default must
             # not turn a missing evaluation into a passing rehearsal.
             start = len(observer.events)
@@ -274,7 +278,7 @@ async def rehearsal(
             observer.require_evaluation(start, identity, scenario.traits, expected_flag)
             start = len(observer.events)
             try:
-                await complete_journey(page, values, result, journey)
+                await complete_journey(page, values, result, journey, phase=phase)
             except AssertionError:
                 # Attribute a failed completion only when that action also evaluated the flag.
                 result["windows"]["complete"] = [start, len(observer.events)]
@@ -302,7 +306,9 @@ async def rehearsal(
             baseline_flag,
             args.out,
             "journey-baseline-control.zip",
-            lambda result: fresh_journey(control, result, control_scenario),
+            lambda result: fresh_journey(
+                control, result, control_scenario, phase="baseline_control"
+            ),
         )
         if report["cases"]["journey"]["steps"]["baseline_control"]["status"] != "PASS":
             report["recovery"]["trigger"] = (
@@ -368,12 +374,14 @@ async def rehearsal(
                 expected_flag,
                 args.out,
                 "journey-fresh.zip",
-                lambda result: fresh_journey(fresh, result),
+                lambda result: fresh_journey(fresh, result, phase="candidate_fresh"),
             )
 
             async def warm_action(result):
                 await same_document(warm, token)
-                response = await complete_journey(warm, values, result)
+                response = await complete_journey(
+                    warm, values, result, phase="candidate_warm"
+                )
                 await same_document(warm, token)
                 return response
 
@@ -466,14 +474,14 @@ async def rehearsal(
             expected_flag,
             args.out,
             "journey-rollback.zip",
-            lambda result: fresh_journey(fresh, result),
+            lambda result: fresh_journey(fresh, result, phase="rollback"),
         )
         if candidate_values is not None:
 
             async def rollback_action(result):
                 await same_document(candidate_tab, candidate_token)
                 response = await complete_journey(
-                    candidate_tab, candidate_values, result
+                    candidate_tab, candidate_values, result, phase="rollback_warm"
                 )
                 await same_document(candidate_tab, candidate_token)
                 return response
@@ -621,6 +629,78 @@ async def execute(lab, args, scenario, report):
         await observer.close()
 
 
+def value_changes(report):
+    """Summarize flag defaults without changing the underlying snapshots."""
+    change = report.get("change", {})
+    baseline = change.get("baseline", {}).get("flags", {})
+    candidate = change.get("candidate", {}).get("flags", {})
+    summaries = {}
+    for name, before in baseline.items():
+        if name not in candidate:
+            continue
+        left = before["environment_default"]
+        right = candidate[name]["environment_default"]
+        default_changed = json_bytes(left) != json_bytes(right)
+        old_overrides = {
+            item["segment_id"]: item for item in before["ordinary_overrides"]
+        }
+        new_overrides = {
+            item["segment_id"]: item for item in candidate[name]["ordinary_overrides"]
+        }
+        overrides = [
+            {
+                "segment_id": segment_id,
+                "before": old_overrides.get(segment_id),
+                "after": new_overrides.get(segment_id),
+            }
+            for segment_id in sorted(old_overrides.keys() | new_overrides.keys())
+            if json_bytes(old_overrides.get(segment_id))
+            != json_bytes(new_overrides.get(segment_id))
+        ]
+        if not default_changed and not overrides:
+            continue
+        summary = {
+            "before": left,
+            "after": right,
+            "default_changed": default_changed,
+            "items": [],
+            "overrides": overrides,
+        }
+        values = [item.get("value") for item in (left, right)]
+        if default_changed and all(
+            isinstance(value, dict) and value.get("type") == "string"
+            for value in values
+        ):
+            try:
+                arrays = [json.loads(value["value"]) for value in values]
+            except (ValueError, TypeError, KeyError):
+                arrays = []
+            if len(arrays) == 2 and all(
+                isinstance(array, list)
+                and all(
+                    isinstance(item, dict) and isinstance(item.get("id"), str)
+                    for item in array
+                )
+                and len({item["id"] for item in array}) == len(array)
+                for array in arrays
+            ):
+                old, new = ({item["id"]: item for item in array} for array in arrays)
+                for item_id in old.keys() - new.keys():
+                    summary["items"].append("Removed: " + item_id)
+                for item_id in new.keys() - old.keys():
+                    summary["items"].append("Added: " + item_id)
+                for item_id in old.keys() & new.keys():
+                    if json_bytes(old[item_id]) != json_bytes(new[item_id]):
+                        summary["items"].append("Changed: " + item_id)
+                if [item["id"] for item in arrays[0] if item["id"] in new] != [
+                    item["id"] for item in arrays[1] if item["id"] in old
+                ]:
+                    summary["items"].append("Order changed")
+                summary["items"].sort()
+        summaries[name] = summary
+    return summaries
+
+
 def run_existing(args):
     if isinstance(args.flag, str):
         args.flag = [args.flag]
@@ -652,7 +732,9 @@ def run_existing(args):
         autoescape=select_autoescape(["html"]),
     )
     (args.out / "index.html").write_text(
-        templates.get_template("journey_report.html").render(report=report),
+        templates.get_template("journey_report.html").render(
+            report=report, value_changes=value_changes(report)
+        ),
         encoding="utf-8",
     )
     if report.get("error"):

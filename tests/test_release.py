@@ -215,6 +215,50 @@ class ReleasePlanTests(unittest.TestCase):
             )
             self.assertTrue(all("/clone/" in path for _, path in lab.writes))
 
+    def test_inline_diff_describes_array_ids_and_handles_arbitrary_values(self):
+        from client_compatibility_lab.existing import value_changes
+
+        def default(value):
+            return {
+                "environment_default": {
+                    "enabled": True,
+                    "value": {"type": "string", "value": value},
+                },
+                "ordinary_overrides": [],
+            }
+
+        report = {
+            "change": {
+                "baseline": {
+                    "flags": {
+                        "options": default('[{"id":"old","name":"Old"}]'),
+                        "policy": default("hold"),
+                    }
+                },
+                "candidate": {
+                    "flags": {
+                        "options": default('[{"id":"new","name":"New"}]'),
+                        "policy": default("reprice"),
+                    }
+                },
+            }
+        }
+        result = value_changes(report)
+        self.assertEqual(["Added: new", "Removed: old"], result["options"]["items"])
+        self.assertEqual("hold", result["policy"]["before"]["value"]["value"])
+        self.assertEqual("reprice", result["policy"]["after"]["value"]["value"])
+        report["change"]["candidate"]["flags"]["policy"]["ordinary_overrides"] = [
+            {
+                "segment_id": 8,
+                "rank": 0,
+                "enabled": True,
+                "value": {"type": "string", "value": "reprice"},
+            }
+        ]
+        result = value_changes(report)
+        self.assertEqual(8, result["policy"]["overrides"][0]["segment_id"])
+        self.assertIsNone(result["policy"]["overrides"][0]["before"])
+
     def test_report_renders_when_an_older_release_has_no_diff_summary(self):
         from jinja2 import Environment, FileSystemLoader, select_autoescape
 

@@ -1,7 +1,7 @@
 """Declarative browser journeys for an existing application."""
 
 import re
-from typing import Annotated
+from typing import Annotated, Literal
 
 from playwright.async_api import expect as expect_locator
 from pydantic import Field, JsonValue, field_validator, model_validator
@@ -24,6 +24,16 @@ class AfterChange(Input):
     click: NonEmpty | Annotated[list[NonEmpty], Field(min_length=1)]
     expect: dict[NonEmpty, NonEmpty] = Field(default_factory=dict)
     expect_contains: dict[NonEmpty, NonEmpty] = Field(default_factory=dict)
+    expect_by_phase: dict[
+        Literal[
+            "baseline_control",
+            "candidate_fresh",
+            "candidate_warm",
+            "rollback",
+            "rollback_warm",
+        ],
+        dict[NonEmpty, NonEmpty],
+    ] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def has_assertions(self):
@@ -62,6 +72,11 @@ class Scenario(Input):
             *self.headers.values(),
             *self.after_change.expect.values(),
             *self.after_change.expect_contains.values(),
+            *(
+                value
+                for checks in self.after_change.expect_by_phase.values()
+                for value in checks.values()
+            ),
         ]:
             if set(TOKEN.findall(template)) - variables:
                 raise ValueError("A template references an unknown remembered value")
@@ -90,7 +105,12 @@ async def prepare(page, app_url: str, identity: str, scenario: Scenario):
 
 
 async def verify(
-    page, variables: dict[str, str], scenario: Scenario, record_state=None
+    page,
+    variables: dict[str, str],
+    scenario: Scenario,
+    record_state=None,
+    *,
+    phase=None,
 ):
     clicks = scenario.after_change.click
     selectors = [clicks] if isinstance(clicks, str) else clicks
@@ -106,9 +126,12 @@ async def verify(
     for selector in selectors[1:]:
         await page.locator(selector).click()
     checks = []
+    if scenario.after_change.expect_by_phase and phase is None:
+        raise ValueError("A phase is required for phase-specific expectations")
     for contains, assertions in (
         (False, scenario.after_change.expect),
         (True, scenario.after_change.expect_contains),
+        (False, scenario.after_change.expect_by_phase.get(phase, {})),
     ):
         for selector, template in assertions.items():
             locator = page.locator(selector)

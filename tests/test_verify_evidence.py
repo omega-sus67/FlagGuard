@@ -214,6 +214,27 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Broken revision"):
             verify_evidence(self.path)
 
+    def test_phase_specific_checkout_path_mismatch_fails(self):
+        scenario_path = self.path / "scenario.yml"
+        scenario = yaml.safe_load(scenario_path.read_text())
+        scenario["after_change"]["expect_by_phase"] = {
+            "candidate_fresh": {"#checkout-path": "Checkout V2"}
+        }
+        scenario_path.write_text(yaml.safe_dump(scenario))
+        self.report["scenario_sha256"] = digest(scenario_path.read_bytes())
+        self.report["cases"]["journey"]["steps"]["candidate_fresh"]["checks"].append(
+            {
+                "selector": "#checkout-path",
+                "comparison": "equals",
+                "expected": "Checkout V2",
+                "actual": "Checkout V1",
+                "passed": True,
+            }
+        )
+        self.save_report()
+        with self.assertRaisesRegex(ValueError, "Journey check mismatch"):
+            verify_evidence(self.path)
+
     def test_transition_overlap_fails(self):
         self.report["transition_windows"]["publish"]["end"] += 1
         self.save_report()

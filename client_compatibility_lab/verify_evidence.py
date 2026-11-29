@@ -295,6 +295,12 @@ def verify_evidence(directory):
                 for selector, template in assertions.get(key, {}).items():
                     value = render_template(template, variables)
                     expected_checks.append((selector, comparison, value))
+            for selector, template in (
+                assertions.get("expect_by_phase", {}).get(phase, {}).items()
+            ):
+                expected_checks.append(
+                    (selector, "equals", render_template(template, variables))
+                )
             checks = step.get("checks", [])
             require(
                 len(checks) == len(expected_checks),
